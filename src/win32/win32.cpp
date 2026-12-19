@@ -1,6 +1,7 @@
 // The Win32 calls Mullion makes, natively on macOS. See include/native/windows/win32_compat.h.
 #include <windows.h>
 #include "cocoa.h"
+#include "host_handles.h"
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
@@ -48,6 +49,10 @@ void release(Object *o) {
 }
 } // namespace
 
+// the host's handles are small numbers, the objects here are pointers
+static std::atomic<const W3HostHandles *> host;
+static const W3HostHandles *of_host(HANDLE h) { return h && uintptr_t(h) < 1ull << 32 ? host.load() : nullptr; }
+
 struct W3Wait {
   PTP_WAIT_CALLBACK callback;
   void *context;
@@ -57,6 +62,9 @@ struct W3Wait {
 };
 
 extern "C" {
+void w3win32_use_handles(const W3HostHandles *h) {
+  if (h->size == sizeof *h) host = h; else fprintf(stderr, "[RED] w3win32: the host's handle table has another size\n");
+}
 HANDLE GetCurrentProcess() { return (HANDLE)-1; }
 HANDLE GetCurrentThread() { return (HANDLE)-2; }
 DWORD GetCurrentProcessId() { return getpid(); }
@@ -81,6 +89,7 @@ uint64_t GetTickCount64() { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 100
 
 HANDLE CreateEventW(SECURITY_ATTRIBUTES *, BOOL manual, BOOL set, LPCWSTR name) {
   if (name) RED();
+  if (auto w = host.load()) return w->create_event(manual, set);
   auto o = new Object;
   o->manual = manual;
   o->count = set ? 1 : 0;
@@ -88,6 +97,7 @@ HANDLE CreateEventW(SECURITY_ATTRIBUTES *, BOOL manual, BOOL set, LPCWSTR name) 
 }
 HANDLE CreateSemaphoreW(SECURITY_ATTRIBUTES *, LONG count, LONG most, LPCWSTR name) {
   if (name) RED();
+  if (auto w = host.load()) return w->create_semaphore(count, most);
   auto o = new Object;
   o->semaphore = true;
   o->count = count;
@@ -95,6 +105,7 @@ HANDLE CreateSemaphoreW(SECURITY_ATTRIBUTES *, LONG count, LONG most, LPCWSTR na
   return o;
 }
 BOOL SetEvent(HANDLE h) {
+  if (auto w = of_host(h)) return w->set(h);
   auto o = object(h);
   if (!o || o->semaphore) return FALSE;
   std::lock_guard lock(o->mutex);
@@ -103,6 +114,7 @@ BOOL SetEvent(HANDLE h) {
   return TRUE;
 }
 BOOL ResetEvent(HANDLE h) {
+  if (auto w = of_host(h)) return w->reset(h);
   auto o = object(h);
   if (!o || o->semaphore) return FALSE;
   std::lock_guard lock(o->mutex);
@@ -110,6 +122,7 @@ BOOL ResetEvent(HANDLE h) {
   return TRUE;
 }
 BOOL ReleaseSemaphore(HANDLE h, LONG n, LONG *previous) {
+  if (auto w = of_host(h)) return w->release(h, n, previous);
   auto o = object(h);
   if (!o || !o->semaphore || n <= 0) return FALSE;
   std::lock_guard lock(o->mutex);
@@ -120,6 +133,7 @@ BOOL ReleaseSemaphore(HANDLE h, LONG n, LONG *previous) {
   return TRUE;
 }
 DWORD WaitForSingleObject(HANDLE h, DWORD ms) {
+  if (auto w = of_host(h)) return w->wait(h, ms);
   auto o = object(h);
   if (!o) return WAIT_FAILED;
   o->references++;
@@ -138,6 +152,7 @@ DWORD WaitForSingleObject(HANDLE h, DWORD ms) {
   return result;
 }
 BOOL CloseHandle(HANDLE h) {
+  if (auto w = of_host(h)) return w->close(h);
   auto o = object(h);
   if (!o) return FALSE;
   release(o);
@@ -145,6 +160,10 @@ BOOL CloseHandle(HANDLE h) {
 }
 // a duplicate is the same pointer with one more reference
 BOOL DuplicateHandle(HANDLE, HANDLE h, HANDLE, HANDLE *out, DWORD, BOOL, DWORD options) {
+  if (auto w = of_host(h)) {
+    if (options & DUPLICATE_CLOSE_SOURCE) { *out = h; return TRUE; }
+    return (*out = w->duplicate(h)) != nullptr;
+  }
   auto o = object(h);
   if (!o) return FALSE;
   if (!(options & DUPLICATE_CLOSE_SOURCE)) o->references++;
