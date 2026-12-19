@@ -422,6 +422,15 @@ wmt_flight_main(DWORD reason, BOOL exiting) {
   }
   }
 }
+#else
+// the bridge is called directly here: no calls to time, and no flight recorder
+void WMTDiagTimeCalls(void) {}
+uint32_t WMTDiagTakeCalls(struct WMTDiagCall *calls, uint32_t capacity) { return 0; }
+void WMTDiagCallTotals(struct WMTDiagCall calls[WMTLegacyDiagCallCount]) {}
+int64_t WMTDiagSemaphoreCount(void *semaphore) { return 0; }
+const void *WMTFlightSite(const char *format) { return format; }
+void WMTFlightRecord(const void *site, uint64_t a, uint64_t b, uint64_t c, uint64_t d) {}
+void WMTFlightDump(const char *reason) {}
 #endif
 
 WINEMETAL_API void

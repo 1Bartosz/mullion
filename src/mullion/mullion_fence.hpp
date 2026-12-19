@@ -102,6 +102,12 @@ HRESULT shareHandle(WMT::SharedEvent event, const char (&event_name)[54], const 
 WMT::Reference<WMT::SharedEvent> openSharedEvent(WMT::Device mtl, HANDLE handle, char (&event_name)[54]);
 // a new NT handle to what is shared under `name` among the session's objects
 HRESULT openHandleByName(const WCHAR *name, DWORD access, HANDLE *handle);
+#else
+// a fence is not shared with another process here
+inline bool shareEvent(WMT::SharedEvent, char (&)[54]) { return false; }
+inline HRESULT shareHandle(WMT::SharedEvent, const char (&)[54], const SECURITY_ATTRIBUTES *, const WCHAR *, HANDLE *) { return E_NOTIMPL; }
+inline WMT::Reference<WMT::SharedEvent> openSharedEvent(WMT::Device, HANDLE, char (&)[54]) { return {}; }
+inline HRESULT openHandleByName(const WCHAR *, DWORD, HANDLE *) { return E_NOTIMPL; }
 #endif
 
 }; // namespace mullion

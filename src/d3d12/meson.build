@@ -36,6 +36,7 @@ d3d12core_dll = shared_library('d3d12core', d3d12_src,
   link_depends        : [ d3d12_link_depends ],
 )
 
+if mullion_crossbuild
 # the loader applications link to
 d3d12_dll = shared_library('d3d12', 'd3d12_loader.cpp',
   name_prefix         : '',
@@ -49,6 +50,14 @@ d3d12_dep = declare_dependency(
   link_with           : [ d3d12_dll ],
   include_directories : [ mullion_include_path, include_directories('.') ],
 )
+
+else
+# no loader: a program links to the core
+d3d12_dep = declare_dependency(
+  link_with           : [ d3d12core_dll ],
+  include_directories : [ mullion_include_path, include_directories('.') ],
+)
+endif
 
 if wine_builtin_dll
 foreach dll : [ d3d12_dll, d3d12core_dll ]
