@@ -1,4 +1,4 @@
-project('mullion', ['c', 'cpp'], version : 'v0.1', meson_version: '>=1.3.0', default_options : [ 
+project('mullion', ['c', 'cpp', 'objcpp'], version : 'v0.1', meson_version: '>=1.3.0', default_options : [ 
   'cpp_std=c++20', 
   'warning_level=2', 
   'build.cpp_std=c++20',
@@ -23,6 +23,7 @@ mullion_include_dirs = [
 
 mullion_native_include_dirs = [
   './include/native/windows',
+  './include/native/mingw14',
   './include/native/directx',
 ]
 

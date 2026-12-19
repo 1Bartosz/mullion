@@ -45,5 +45,6 @@ util_lib = static_library('util', util_src,
 
 util_dep = declare_dependency(
   link_with           : [ util_lib ],
+  dependencies        : [ win32_dep ],
   include_directories : [ include_directories('.') ],
 )

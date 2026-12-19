@@ -2448,6 +2448,30 @@ static NTSTATUS
 _CreateMetalViewFromHWND(void *obj) {
   struct unixcall_create_metal_view_from_hwnd *params = obj;
 
+#ifdef MULLION_NATIVE
+  // the handle is an NSView*; a view of ours fills it and follows its size, so nothing has to say where it is
+  if (params->hwnd) {
+    NSView *parent = (NSView *)params->hwnd;
+    MullionMetalHost *host = [[MullionMetalHost alloc] init];
+    [CATransaction begin];
+    host->layer = [[CAMetalLayer alloc] init];
+    host->layer.device = (id<MTLDevice>)params->device;
+    [CATransaction commit];
+    [CATransaction flush];
+    params->ret_view = (obj_handle_t)host;
+    params->ret_layer = (obj_handle_t)host->layer;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      host->view = [[MullionMetalView alloc] initWithFrame:parent.bounds];
+      host->view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+      host->view.layer = host->layer;
+      host->view.wantsLayer = YES;
+      [parent addSubview:host->view];
+      MullionAttachOcclusionObserver(host, parent.window);
+    });
+  }
+  return STATUS_SUCCESS;
+#endif
+
   struct macdrv_win_data *(*pfn_get_win_data)(HWND hwnd) = NULL;
   void (*pfn_release_win_data)(struct macdrv_win_data *data) = NULL;
   macdrv_metal_view (*pfn_macdrv_view_create_metal_view)(macdrv_view v, macdrv_metal_device d) = NULL;
@@ -2511,6 +2535,10 @@ _CreateMetalViewFromHWND(void *obj) {
 static NTSTATUS
 _MetalView_setPlacement(void *obj) {
   struct unixcall_metal_view_set_placement *params = obj;
+#ifdef MULLION_NATIVE
+  params->ret = false; // the view follows its parent
+  return STATUS_SUCCESS;
+#endif
   MullionMetalHost *host = (MullionMetalHost *)params->view;
   // winemac.drv places its own views
   if (!(params->ret = [host isKindOfClass:[MullionMetalHost class]] && !host->macdrv_metal))
@@ -3583,8 +3611,6 @@ _WMTQueryDisplaySettingForLayer(void *obj) {
   return STATUS_SUCCESS;
 }
 
-#ifndef MULLION_NATIVE
-
 typedef struct {
   _Atomic(CFRunLoopRef) runloop_ref;
   MTLSharedEventListener *shared_listener;
@@ -3787,29 +3813,6 @@ _SharedEventListener_destroy(void *obj) {
   return STATUS_SUCCESS;
 }
 
-#else
-static NTSTATUS
-_MTLSharedEvent_setWin32EventAtValue(void *obj) {
-  // nop
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-_SharedEventListener_start(void *obj) {
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-_SharedEventListener_create(void *obj) {
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-_SharedEventListener_destroy(void *obj) {
-  return STATUS_SUCCESS;
-}
-
-#endif
 
 static NTSTATUS
 CREATES(_MTLDevice_newFence)(void *obj) {

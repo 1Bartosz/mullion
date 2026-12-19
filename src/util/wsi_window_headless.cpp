@@ -17,11 +17,13 @@
 namespace mullion::wsi {
 
 void getWindowSize(HWND hWindow, uint32_t *pWidth, uint32_t *pHeight) {
+  RECT client{};
+  GetClientRect(hWindow, &client);
   if (pWidth)
-    *pWidth = 1024;
+    *pWidth = client.right;
 
   if (pHeight)
-    *pHeight = 1024;
+    *pHeight = client.bottom;
 }
 
 bool resizeWindow(HWND hWindow, MullionWindowState *pState, uint32_t width,
@@ -61,6 +63,6 @@ bool updateFullscreenWindow(HMONITOR hMonitor, HWND hWindow, MullionWindowState 
 
 bool isForeground(HWND hWindow) { return true; }
 
-bool isMinimized(HWND hWindow) { return false; }
+bool isMinimized(HWND hWindow) { return IsIconic(hWindow); }
 
 } // namespace mullion::wsi

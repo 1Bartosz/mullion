@@ -15,7 +15,7 @@ winemetal_ld_args = [
 
 winemetal_dll = shared_library('winemetal', winemetal_src,
   name_prefix         : '',
-  dependencies        : [ airconv_dep_darwin ],
+  dependencies        : [ airconv_dep_darwin, win32_dep ],
   include_directories : [ mullion_include_path, include_directories('.') ],
   c_args              : ['-ObjC', '-DMULLION_NATIVE=1'],
   link_args           : winemetal_ld_args,

@@ -19,6 +19,10 @@
 #include <limits.h>
 #endif
 
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
+
 #include "util_env.hpp"
 #include <cstring>
 #include "unknwn.h"
@@ -112,6 +116,13 @@ std::string getExePath() {
   size_t count = readlink("/proc/self/exe", exePath.data(), exePath.size());
 
   return std::string(exePath.begin(), exePath.begin() + count);
+#elif defined(__APPLE__)
+  uint32_t size = 0;
+  _NSGetExecutablePath(nullptr, &size);
+  std::string path(size, 0);
+  _NSGetExecutablePath(path.data(), &size);
+  path.resize(std::strlen(path.c_str()));
+  return path;
 #else
   return std::string(""); //TODO
 #endif

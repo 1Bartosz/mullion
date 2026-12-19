@@ -20,6 +20,7 @@
 #include <atomic>
 #include <cfloat>
 #include <climits>
+#include <limits>
 
 namespace mullion {
 
@@ -530,7 +531,7 @@ public:
     if (!waitable && !internal_pacing)
       return;
     present_semaphore_ =
-        CreateSemaphore(nullptr, frame_latency, waitable ? DXGI_MAX_SWAP_CHAIN_BUFFERS : LONG_MAX, nullptr);
+        CreateSemaphore(nullptr, frame_latency, waitable ? DXGI_MAX_SWAP_CHAIN_BUFFERS : std::numeric_limits<LONG>::max(), nullptr);
     if (waitable)
       frame_latency_fence_ = std::make_unique<CpuFence>();
   }
