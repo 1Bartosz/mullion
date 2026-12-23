@@ -1870,6 +1870,11 @@ public:
       auto outputs = PixelShaderOutputFormats(ref_ps.PixelShader, {formats.data(), pDesc->NumRenderTargets},
                                              dual_source_blending);
       std::copy(outputs.begin(), outputs.end(), data_ps.pixel_formats);
+      // Metal rounds an 8-bit UNORM output half a step above a value up, where games expect it to round down: they store
+      // a material's number n as (n + 0.5) / 255. as D3D11's pipelines do (PipelineTargets)
+      for (unsigned i = 0; i < pDesc->NumRenderTargets; i++)
+        if (IsUnorm8RenderTargetFormat(formats[i]) && !(outputs[i] & SM50_PIXEL_FORMAT_CHANNELS))
+          data_ps.unorm_output_reg_mask |= 1u << i;
 
       SM50_SHADER_ROOT_SIGNATURE_DATA rootsig;
       SM50_SHADER_ROOT_CONSTANTS_DATA root_constants{};
