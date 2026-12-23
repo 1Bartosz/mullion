@@ -1926,7 +1926,8 @@ convert_dxil(
   // the UAVs the shader reads, as {range, register}; a register it computes stands for its whole range. A write to any
   // other needs no fence, which only a later read in the same dispatch waits for: a pass that writes a mip chain
   // through an array of UAVs reads one or two of them, and fences after the rest take most of its time.
-  // MULLION_AIRCONV_SKIP=unread-texture-fences fences every write
+  // the ranges that stand for a descriptor heap overlap, one for each type, so a write through one may be read through
+  // another: they keep their fences. MULLION_AIRCONV_SKIP=unread-texture-fences fences every write
   std::set<std::pair<uint32_t, uint32_t>> read_uavs;
   std::set<uint32_t> read_uav_ranges;
   const bool fence_unread = [&] {
@@ -1952,7 +1953,9 @@ convert_dxil(
       read_uav_ranges.insert(range);
   }
   auto uav_read = [&](uint32_t range, Value *index) {
-    if (fence_unread || read_uav_ranges.count(range))
+    auto uav = info.uavMap.find(range);
+    if (fence_unread || read_uav_ranges.count(range) || uav == info.uavMap.end() ||
+        uav->second.range.space == kDescriptorHeapSpace)
       return true;
     if (auto fixed = dyn_cast<ConstantInt>(index))
       return read_uavs.count({range, uint32_t(fixed->getZExtValue())}) != 0;
