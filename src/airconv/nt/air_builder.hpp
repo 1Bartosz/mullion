@@ -236,7 +236,7 @@ public:
 
   CallInst *CreateWrite(
       const Texture &Texture, Value *Handle, Value *Pos, Value *ArrayIndex, Value *CubeFace, Value *Level,
-      Value *ValVec4, bool DeviceCoherent = false
+      Value *ValVec4, bool DeviceCoherent = false, bool Fence = true
   );
 
   std::pair<Value *, Value *> CreateAtomicCmpXchg(

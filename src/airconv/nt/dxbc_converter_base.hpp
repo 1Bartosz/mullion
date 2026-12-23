@@ -56,6 +56,7 @@ struct TextureResourceHandle {
   bool GlobalCoherent;
   llvm::Value *Range = nullptr;
   bool IsUAV = false;
+  bool Fenced = true; // whether a thread may read what it writes here: a texture no shader code reads needs no fence
 };
 
 struct BufferResourceHandle {

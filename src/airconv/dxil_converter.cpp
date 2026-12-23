@@ -1923,6 +1923,44 @@ convert_dxil(
       if (is_dx_op(&I))
         calls.push_back(cast<CallInst>(&I));
 
+  // the UAVs the shader reads, as {range, register}; a register it computes stands for its whole range. A write to any
+  // other needs no fence, which only a later read in the same dispatch waits for: a pass that writes a mip chain
+  // through an array of UAVs reads one or two of them, and fences after the rest take most of its time.
+  // MULLION_AIRCONV_SKIP=unread-texture-fences fences every write
+  std::set<std::pair<uint32_t, uint32_t>> read_uavs;
+  std::set<uint32_t> read_uav_ranges;
+  const bool fence_unread = [&] {
+    auto skip = getenv("MULLION_AIRCONV_SKIP");
+    // another function of the module may read what this one writes
+    return (skip && strstr(skip, "unread-texture-fences")) ||
+           llvm::any_of(*ctx.function->getParent(), [&](auto &F) { return !F.isDeclaration() && &F != ctx.function; });
+  }();
+  auto number = [](Value *v) { return uint32_t(cast<ConstantInt>(v)->getZExtValue()); };
+  for (auto made : calls) {
+    if (opcode(made) != CreateHandle || number(made->getArgOperand(1)) != UAV)
+      continue;
+    bool only_written = llvm::all_of(made->users(), [&](User *user) {
+      auto call = dyn_cast<CallInst>(user);
+      return call && is_dx_op(call) && opcode(call) == TextureStore;
+    });
+    if (only_written)
+      continue;
+    auto range = number(made->getArgOperand(2));
+    if (auto index = dyn_cast<ConstantInt>(made->getArgOperand(3)))
+      read_uavs.insert({range, uint32_t(index->getZExtValue())});
+    else
+      read_uav_ranges.insert(range);
+  }
+  auto uav_read = [&](uint32_t range, Value *index) {
+    if (fence_unread || read_uav_ranges.count(range))
+      return true;
+    if (auto fixed = dyn_cast<ConstantInt>(index))
+      return read_uavs.count({range, uint32_t(fixed->getZExtValue())}) != 0;
+    // any register of the range
+    auto first = read_uavs.lower_bound({range, 0});
+    return first != read_uavs.end() && first->first == range;
+  };
+
   // an amplification shader builds its payload in a groupshared variable and sends it with DispatchMesh. where that
   // variable is the payload from its first byte, no larger, and only loaded, stored and copied, the group builds it in
   // Metal's payload itself: DispatchMesh copies nothing, its group needs no memory for it, and the group's barriers
@@ -3019,6 +3057,8 @@ convert_dxil(
           buffer(ctx.binding.GetUAVBuffer(air, id, a(3)));
         else
           texture(ctx.binding.GetUAVTexture(air, id, a(3)));
+        if (h.texture)
+          h.texture->Fenced = h.texture->GlobalCoherent || uav_read(id, a(3));
         if (entry(info.uavMap, id).with_counter)
           h.counter = ctx.binding.GetUAVCounter(air, id, a(3));
         break;

@@ -664,7 +664,7 @@ AIRBuilder::CreateRead(
 CallInst *
 AIRBuilder::CreateWrite(
     const Texture &Texture, Value *Handle, Value *Pos, Value *ArrayIndex, Value *CubeFace, Value *Level, Value *ValVec4,
-    bool DeviceCoherent
+    bool DeviceCoherent, bool Fence
 ) {
   assert(Texture.kind <= Texture::last_resource_kind);
   auto &TexInfo = TextureInfo[Texture.kind];
@@ -702,7 +702,7 @@ AIRBuilder::CreateWrite(
   FnName += getTypeOverloadSuffix(getTexelType(Texture), getTexelSign(Texture));
 
   auto Write = AirCall(FnName, getVoidTy(), Ops, Attrs);
-  if (Texture.memory_access == Texture::acesss_readwrite) // a thread reads what it wrote only past a fence
+  if (Fence && Texture.memory_access == Texture::acesss_readwrite) // a thread reads what it wrote only past a fence
     CreateTextureFence(Texture, Handle);
   return Write;
 }

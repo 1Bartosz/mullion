@@ -1894,13 +1894,13 @@ Converter::WriteTexel(
     ir.CreateBr(Done);
 
     ir.SetInsertPoint(HWBB);
-    air.CreateWrite(Tex.Texture, Tex.Handle, Address, ArrayIndex, nullptr, ir.getInt32(0), Value, Tex.GlobalCoherent);
+    air.CreateWrite(Tex.Texture, Tex.Handle, Address, ArrayIndex, nullptr, ir.getInt32(0), Value, Tex.GlobalCoherent, Tex.Fenced);
     ir.CreateBr(Done);
 
     ir.SetInsertPoint(Done, Done->begin());
     return;
   }
-  air.CreateWrite(Tex.Texture, Tex.Handle, Address, ArrayIndex, nullptr, ir.getInt32(0), Value, Tex.GlobalCoherent);
+  air.CreateWrite(Tex.Texture, Tex.Handle, Address, ArrayIndex, nullptr, ir.getInt32(0), Value, Tex.GlobalCoherent, Tex.Fenced);
 }
 
 std::pair<llvm::Value *, llvm::Value *>
