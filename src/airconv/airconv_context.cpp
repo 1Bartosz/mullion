@@ -325,6 +325,87 @@ ContractOutsidePosition(llvm::Module &M) {
   }
 }
 
+// a thread reads what it wrote to a texture only past a fence, which CreateWrite puts after every write to a texture
+// the shader also reads. most of these texels are never read by the thread that wrote them, and a fence keeps the GPU
+// from going on with the next write, so the fences move to the reads: one on the read texture, before each read that a
+// write may reach, unless one is already between the last write and it. what a thread sees is the same: a write before
+// the read is before the fence. a shader whose threads wait for each other (a barrier, an atomic, coherent memory) keeps
+// its fences: there a thread may read what another wrote, which only the writer's fence orders.
+// MULLION_AIRCONV_SKIP=late-texture-fences leaves them after the writes
+static void
+MoveTextureFences(llvm::Module &M) {
+  if (auto skip = getenv("MULLION_AIRCONV_SKIP"); skip && strstr(skip, "late-texture-fences"))
+    return;
+  if (!hasDeclaredFunctionWithPrefix(M, {"air.fence_texture"}))
+    return;
+  for (auto &F : M) {
+    auto Name = F.getName();
+    if (Name.contains("barrier") || Name.contains("atomic") || Name.contains("coherent"))
+      return;
+    for (auto &I : instructions(F))
+      if (I.isAtomic())
+        return;
+  }
+  auto NameOf = [](const Instruction &I) {
+    auto Call = dyn_cast<CallInst>(&I);
+    auto Callee = Call ? Call->getCalledFunction() : nullptr;
+    return Callee ? Callee->getName() : StringRef();
+  };
+  for (auto &F : M) {
+    std::vector<Instruction *> Fences;
+    for (auto &I : instructions(F))
+      if (NameOf(I).startswith("air.fence_texture"))
+        Fences.push_back(&I);
+    if (Fences.empty())
+      continue;
+    // a write whose fence goes is unfenced from there on; the blocks one may reach are those after it
+    std::map<BasicBlock *, bool> Unfenced; // at the block's start
+    auto Passes = [&](BasicBlock &BB) {
+      return Unfenced[&BB] || llvm::any_of(BB, [&](auto &I) { return NameOf(I).startswith("air.fence_texture"); });
+    };
+    for (bool Changed = true; Changed;) {
+      Changed = false;
+      for (auto &BB : F)
+        if (Passes(BB))
+          for (auto Next : successors(&BB))
+            Changed |= !std::exchange(Unfenced[Next], true);
+    }
+    std::vector<std::pair<Instruction *, FunctionCallee>> Reads;
+    for (auto &BB : F) {
+      bool Written = Unfenced[&BB];
+      SmallPtrSet<Value *, 4> Fenced; // since the last write in this block
+      for (auto &I : BB) {
+        auto Name = NameOf(I);
+        if (Name.startswith("air.fence_texture")) {
+          Written = true;
+          Fenced.clear();
+          continue;
+        }
+        if (!Written || !Name.startswith("air.read_texture"))
+          continue;
+        // the read's last operand is the access its texture was declared with
+        auto Call = cast<CallInst>(&I);
+        auto Access = dyn_cast<ConstantInt>(Call->getArgOperand(Call->arg_size() - 1));
+        if ((Access && Access->getZExtValue() != 3) || !Fenced.insert(Call->getArgOperand(0)).second)
+          continue;
+        // "air.read_texture_2d.v4f32" and "air.read_texture_2d.device_coherent.v4f32" are fenced by
+        // "air.fence_texture_2d"
+        auto Kind = Name.drop_front(strlen("air.read_")).split('.').first;
+        auto Handle = Call->getArgOperand(0)->getType();
+        Reads.push_back({&I, M.getOrInsertFunction(
+                                 ("air.fence_" + Kind).str(),
+                                 cast<CallInst>(Fences[0])->getCalledFunction()->getAttributes(),
+                                 Type::getVoidTy(M.getContext()), Handle
+                             )});
+      }
+    }
+    for (auto [Read, Fence] : Reads)
+      CallInst::Create(Fence, {cast<CallInst>(Read)->getArgOperand(0)}, "", Read);
+    for (auto Fence : Fences)
+      Fence->eraseFromParent();
+  }
+}
+
 bool
 runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
   // a pixel shader that was not shaded coarsely keeps every lane's writes
@@ -517,6 +598,7 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
   ContractOutsidePosition(M);
   AvoidNarrowedSignBitCounts(M);
   AvoidConstantDividends(M);
+  MoveTextureFences(M);
   return true;
 }
 
