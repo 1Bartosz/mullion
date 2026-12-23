@@ -330,13 +330,14 @@ ContractOutsidePosition(llvm::Module &M) {
 // from going on with the next write, so the fences move to the reads: one on the read texture, before each read that a
 // write may reach, unless one is already between the last write and it. what a thread sees is the same: a write before
 // the read is before the fence. a shader whose threads wait for each other (a barrier, an atomic, coherent memory) keeps
-// its fences: there a thread may read what another wrote, which only the writer's fence orders.
+// its fences: there a thread may read what another wrote, which only the writer's fence orders. so does any stage but
+// compute, as rasterizer ordered views make pixels wait with nothing in the code to show it.
 // MULLION_AIRCONV_SKIP=late-texture-fences leaves them after the writes
 static void
 MoveTextureFences(llvm::Module &M) {
   if (auto skip = getenv("MULLION_AIRCONV_SKIP"); skip && strstr(skip, "late-texture-fences"))
     return;
-  if (!hasDeclaredFunctionWithPrefix(M, {"air.fence_texture"}))
+  if (!M.getNamedMetadata("air.kernel") || !hasDeclaredFunctionWithPrefix(M, {"air.fence_texture"}))
     return;
   for (auto &F : M) {
     auto Name = F.getName();
