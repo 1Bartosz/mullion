@@ -996,6 +996,12 @@ public:
     cmd.next.set(nullptr);
     encodeCommands(reinterpret_cast<const wmtcmd_compute_nop *>(&cmd));
   }
+  void
+  alsoUpdateFence(Fence fence) {
+    wmtcmd_compute_fence_op cmd{.type = WMTComputeCommandUpdateFence, .also = true, .fence = fence.handle};
+    cmd.next.set(nullptr);
+    encodeCommands(reinterpret_cast<const wmtcmd_compute_nop *>(&cmd));
+  }
 
   template <size_t N>
   void
@@ -1084,11 +1090,11 @@ public:
   void
   encodeComputePass(
       WMTSampleBufferAttachmentInfo *sample, const std::array<Fence, N> &waits, unsigned wait_count,
-      const std::array<std::pair<const void *, uint32_t>, R> &runs, Fence update
+      const std::array<std::pair<const void *, uint32_t>, R> &runs, Fence update, Fence also = {}
   ) {
-    std::array<wmtcmd_compute_fence_op, N + 1> ops{};
-    std::array<const wmtcmd_base *, R + 2> heads;
-    std::array<uint32_t, R + 2> kinds;
+    std::array<wmtcmd_compute_fence_op, N + 2> ops{};
+    std::array<const wmtcmd_base *, R + 3> heads;
+    std::array<uint32_t, R + 3> kinds;
     uint32_t count = 0;
     auto add = [&](const void *head, uint32_t kind) {
       if (head)
@@ -1106,6 +1112,13 @@ public:
       ops[N] = {.type = WMTComputeCommandUpdateFence, .fence = update.handle};
       ops[N].next.set(nullptr);
       add(&ops[N], WMTMetal4Compute);
+    }
+    // `also` is updated beside the fence the buffer's encoder updates as it ends
+    if (also.handle) {
+      ops[N + 1] = {.type = WMTComputeCommandUpdateFence, .fence = also.handle};
+      ops[N + 1].also = true;
+      ops[N + 1].next.set(nullptr);
+      add(&ops[N + 1], WMTMetal4Compute);
     }
     MTL4CommandBuffer_encodeComputePass(handle, sample, heads.data(), kinds.data(), count, !update.handle);
   }

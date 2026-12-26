@@ -522,6 +522,16 @@ public:
         return FAIL(E_FAIL);
     }
     Digest = Sha1HashState::compute(pRawRootSig, RawRootSigSize);
+    if (getenv("W3_BARRIER_LOG") || getenv("W3_EARLY_VERTICES"))
+      for (unsigned i = 0; desc.pParameters && i < desc.NumParameters; i++) {
+        auto &from = desc.pParameters[i];
+        auto &to = Logged.emplace_back(LoggedParameter{from.ParameterType, from.ShaderVisibility});
+        if (from.ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE)
+          to.ranges.assign(from.DescriptorTable.pDescriptorRanges,
+                           from.DescriptorTable.pDescriptorRanges + from.DescriptorTable.NumDescriptorRanges);
+        else if (from.ParameterType != D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS)
+          to.reg = from.Descriptor.ShaderRegister, to.space = from.Descriptor.RegisterSpace;
+      }
 
     if (desc.NumParameters) {
       const bool local = desc.Flags & D3D12_ROOT_SIGNATURE_FLAG_LOCAL_ROOT_SIGNATURE;

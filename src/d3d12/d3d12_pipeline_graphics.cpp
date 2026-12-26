@@ -1756,6 +1756,17 @@ public:
     uses_uav = (mesh_shader ? ref_ms.UAVSlotMask | (AS.pShaderBytecode ? ref_as.UAVSlotMask : 0) : ref_vs.UAVSlotMask) ||
                (tessellation && (ref_hs.UAVSlotMask || ref_ds.UAVSlotMask)) ||
                (pDesc->GS.pShaderBytecode && ref_gs.UAVSlotMask) || (pDesc->PS.pShaderBytecode && ref_ps.UAVSlotMask);
+    auto before_pixels = [&](const MTL_SHADER_REFLECTION &ref) {
+      vertex_srvs[0] |= ref.SRVRegisters[0], vertex_srvs[1] |= ref.SRVRegisters[1];
+      vertex_cbvs |= ref.ConstantBufferRegisters;
+      vertex_uavs |= !!ref.UAVSlotMask;
+    };
+    if (!mesh_shader)
+      before_pixels(ref_vs);
+    if (tessellation)
+      before_pixels(ref_hs), before_pixels(ref_ds);
+    if (pDesc->GS.pShaderBytecode)
+      before_pixels(ref_gs);
 
     SM50_SHADER_IA_INPUT_LAYOUT_DATA data_ia_layout;
     data_ia_layout.type = SM50_SHADER_IA_INPUT_LAYOUT;

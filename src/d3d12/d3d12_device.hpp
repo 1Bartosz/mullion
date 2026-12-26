@@ -484,6 +484,14 @@ public:
   bool StreamOutput;
   uint32_t UploadQwords;
   uint32_t ParameterSlots;
+  // W3_BARRIER_LOG, W3_EARLY_VERTICES: each parameter as described, and its ranges
+  struct LoggedParameter {
+    D3D12_ROOT_PARAMETER_TYPE type;
+    D3D12_SHADER_VISIBILITY visibility;
+    UINT reg = 0, space = 0;
+    std::vector<D3D12_DESCRIPTOR_RANGE1> ranges;
+  };
+  std::vector<LoggedParameter> Logged;
   uint32_t const *SlotQwordOffsets;
   // each parameter's type, beside its offset
   D3D12_ROOT_PARAMETER_TYPE const *SlotTypes;
@@ -708,6 +716,10 @@ public:
   // a stage reads or writes a UAV: only then can a UAV barrier order anything a draw of it does inside a render pass
   bool uses_uav = false;
   bool buffers_only = false;
+  // the registers of the SRVs and constant buffers (MTL_SHADER_REFLECTION's SRVRegisters) its vertex, hull, domain and geometry shaders read
+  uint64_t vertex_srvs[2] = {};
+  uint64_t vertex_cbvs = 0;
+  bool vertex_uavs = false;
   // its pixel shader blends a target itself, reading the blend factor after the depth ranges (SM50_SHADER_BLEND)
   bool shader_blend = false;
   // the vertex shader's output registers, which size a geometry pipeline's object threadgroups (get_gs_vertex_count)

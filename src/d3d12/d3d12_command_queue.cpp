@@ -136,22 +136,115 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
   // updated it, which waited for every pass (WaitAll). a group has at most kGroupPasses passes
   static constexpr unsigned kGroupPasses = 8;
   std::array<WMT::Reference<WMT::Fence>, 2 * kGroupPasses> group_fences_;
-  // the half of group_fences_ the current group's passes update, how many have, how many of the group before did, and
-  // how many of the one before that, whose fences the current half holds until its passes update them
-  unsigned group_half_ = 0, group_count_ = 0, previous_count_ = 0, older_count_ = 0;
-  // a pass that orders itself after all before it encoded nothing (a list's first, which is no pass of Metal's): the
-  // next that does is ordered in its place
-  bool order_next_ = false;
 
   // what a pass waits for and updates: `waits` before it begins (a render pass's before its vertices), `pixels`
   // before its fragments
   struct PassSync {
     std::array<WMT::Fence, kGroupPasses + 1> waits;
     unsigned wait_count = 0;
-    std::array<WMT::Fence, kGroupPasses> pixels;
+    std::array<WMT::Fence, 3 * kGroupPasses + 1> pixels;
     unsigned pixel_count = 0;
     WMT::Fence update;
+    // the pass's of its era (Era)
+    WMT::Fence era;
   };
+
+  // the half of group_fences_ the current group's passes update, how many have, how many of the group before did, and
+  // how many of the one before that, whose fences the current half holds until its passes update them
+  unsigned group_half_ = 0, group_count_ = 0, previous_count_ = 0, older_count_ = 0;
+
+  // W3_EARLY_VERTICES: the groups by number, over the last kEras of them. what waits for all before it is a group of
+  // its own, and has no fence there where it is not a pass of compute or blit work (a count of 0). every pass updates its
+  // era's fence too, and a pass whose vertex reads are known waits with them only for the group after which the last of
+  // them was made ready (ready_, ready_all_). that is all the work up to it: each pass's end waited for the groups
+  // before its own
+  static constexpr unsigned kEras = 64;
+  struct Era {
+    uint64_t number = 0;
+    unsigned count = 0;
+    EncoderId last = 0;
+    std::array<WMT::Reference<WMT::Fence>, kGroupPasses> fences;
+  };
+  std::array<Era, kEras> eras_;
+  uint64_t era_ = 0, ready_all_ = 0;
+  std::unordered_map<const void *, uint64_t> ready_;
+  uint64_t early_ = 0, not_early_ = 0;
+
+  void
+  NextEra() {
+    auto &era = eras_[++era_ % kEras];
+    era.number = era_, era.count = 0;
+  }
+
+  // the fence the pass updates for its era beside what it updates otherwise
+  void
+  JoinEra(PassSync &sync, const EncoderData *pass) {
+    auto &era = eras_[era_ % kEras];
+    era.last = pass->id;
+    sync.era = era.fences[era.count++];
+  }
+
+  // `sync` of a render pass, with the passes that go on in it: its vertices wait for what they read alone, its
+  // fragments for what the pass did
+  void
+  Early(PassSync &sync, const EncoderData *pass, std::span<EncoderData *const> joined) {
+    if (pass->type != EncoderType::Render)
+      return;
+    uint64_t until = ready_all_;
+    auto last = joined.empty() ? pass : joined.back();
+    for (size_t i = 0; i <= joined.size(); i++) {
+      auto part = i ? joined[i - 1] : pass;
+      if (part->vertices != EncoderData::Vertices::Known || (part != last && (part->released || part->releases_all)) ||
+          static_cast<const RenderEncoderData *>(part)->before_head.next.ptr) {
+        not_early_++;
+        return;
+      }
+      for (auto read = part->vertex_reads; read; read = read->next)
+        if (auto at = ready_.find(read->resource); at != ready_.end())
+          until = std::max(until, at->second);
+    }
+    // the oldest group whose fences no later one took stands for those before it
+    if (era_ >= kEras)
+      until = std::max(until, era_ - kEras + 1);
+    while (until < era_ && !eras_[until % kEras].count)
+      until++;
+    if (until >= era_) {
+      not_early_++;
+      return;
+    }
+    early_++;
+    for (unsigned i = 0; i < sync.wait_count; i++)
+      sync.pixels[sync.pixel_count++] = sync.waits[i];
+    sync.wait_count = 0;
+    auto &era = eras_[until % kEras];
+    for (unsigned i = 0; i < era.count; i++)
+      sync.waits[sync.wait_count++] = era.fences[i];
+    if (BarrierLogDir() && early_log_.size() < (1 << 20))
+    {
+      early_log_ += str::format("EARLY ", pass->id, " ", era.last, " era ", until, " of ", era_, "\n");
+      for (auto read = pass->vertex_reads; read; read = read->next) {
+        auto at = ready_.find(read->resource);
+        early_log_ += str::format("ER ", pass->id, " ", read->resource, " ", at == ready_.end() ? 0 : at->second, "\n");
+      }
+    }
+  }
+  std::string early_log_;
+
+  // what the pass, of any kind, left ready to read
+  void
+  Release(const EncoderData *pass) {
+    if (!EarlyVertices())
+      return;
+    if (pass->releases_all)
+      ready_all_ = era_;
+    for (auto note = pass->released; note; note = note->next)
+      ready_[note->resource] = era_;
+    if (ready_.size() > 16384)
+      std::erase_if(ready_, [&](auto &at) { return at.second + kEras <= era_; });
+  }
+  // a pass that orders itself after all before it encoded nothing (a list's first, which is no pass of Metal's): the
+  // next that does is ordered in its place
+  bool order_next_ = false;
 
   // whether a pass's encoder surely does something: a fence update in one that Metal may leave out would leave the
   // fence's last update the older one, which a later pass would then wait for instead
@@ -175,7 +268,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
   // the next pass's waits and update, in the order the passes are submitted. a pass that may do nothing (and a pass
   // of no encoder) neither waits nor updates: it has no work to order
   PassSync
-  NextSync(const EncoderData *pass) {
+  NextSync(const EncoderData *pass, std::span<EncoderData *const> joined = {}) {
     PassSync sync;
     // a Metal 4 pass of compute or blit work that waits for every pass before it, as WaitAll's encoders do, is a
     // segment of the buffer's one compute encoder, which barriers order and whose end updates fence_ (closeCompute).
@@ -190,6 +283,8 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
     auto overlap = ordered_next ? PassOverlap::Ordered : pass->overlap;
     if (segment && (overlap == PassOverlap::Ordered || !group_count_ || group_count_ == kGroupPasses)) {
       WaitAll([&](WMT::Fence fence) { sync.waits[sync.wait_count++] = fence; });
+      if (EarlyVertices())
+        JoinEra(sync, pass);
       return sync;
     }
     sync.waits[sync.wait_count++] = fence_;
@@ -198,6 +293,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
       older_count_ = std::exchange(previous_count_, group_count_);
       group_half_ ^= 1;
       group_count_ = 0;
+      NextEra();
     }
     // a late pass's vertices and its work before it (before_head) wait for the group before the last, whose passes each
     // waited for all before them: what they read was written before a barrier that is not for pixel shading alone, so
@@ -212,6 +308,10 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
       for (unsigned i = 0; i < group_count_; i++)
         sync.pixels[sync.pixel_count++] = group_fences_[group_half_ * kGroupPasses + i];
     sync.update = group_fences_[group_half_ * kGroupPasses + group_count_++];
+    if (EarlyVertices()) {
+      Early(sync, pass, joined);
+      JoinEra(sync, pass);
+    }
     return sync;
   }
 
@@ -224,6 +324,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
     for (unsigned i = 0; i < group_count_; i++)
       wait(WMT::Fence(group_fences_[group_half_ * kGroupPasses + i]));
     group_count_ = previous_count_ = older_count_ = 0;
+    NextEra();
   }
   CaptureState capture_;
   // a Signal and a timestamp resolve wait here for a command buffer the completion thread is done with
@@ -476,7 +577,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
   // its draws have set, of WMT::kPassRectangles
   struct OpenPass {
     decltype(std::declval<MetalCommandBuffer &>().renderCommandEncoder(std::declval<WMTRenderPassInfo &>())) encoder{};
-    WMT::Fence update;
+    WMT::Fence update, era;
     uint32_t scissors = 0, viewports = 0;
   };
 
@@ -1369,6 +1470,11 @@ public:
     for (auto &fence : group_fences_)
       if (!(fence = metal_device.newFence()))
         return E_FAIL;
+    if (EarlyVertices())
+      for (auto &era : eras_)
+        for (auto &fence : era.fences)
+          if (!(fence = metal_device.newFence()))
+            return E_FAIL;
     // the work before the first present is frame 0, as Present numbers the work after it
     capture_.frame(metal_device, 0);
     if (profile_) {
@@ -1598,6 +1704,18 @@ public:
     // "calling ExecuteCommandLists twice in succession ... guarantees that the first workload (A) finishes before the
     // second workload (B)": the call's first pass waits for all before it
     order_next_ = true;
+    if (BarrierLogDir())
+      if (FILE *on = fopen((std::string(BarrierLogDir()) + "/on").c_str(), "r")) {
+        fclose(on);
+        std::string text = std::exchange(early_log_, {}) + str::format("EXEC ", (void *)this, "\n");
+        for (auto &list : recorded) {
+          text += "RUN";
+          for (auto pass = list.entry; pass; pass = pass->next)
+            text += str::format(" ", pass->id, ":", int(pass->type));
+          text += "\n";
+        }
+        AppendBarrierLog(text);
+      }
     auto scope = StartCommitting();
     // the lists' allocators stay, and count the lists as pending, until the last command buffer of theirs completes
     struct Keeps {
@@ -1774,7 +1892,7 @@ public:
         case EncoderType::ComputeParts:
         case EncoderType::Resolve:
           // a pass that goes on in the open encoder is ordered as the one it goes on in
-          sync = open.encoder.handle ? PassSync{} : NextSync(current);
+          sync = open.encoder.handle ? PassSync{} : NextSync(current, current == kept && unresolved_.empty() ? joined : std::span<EncoderData *const>{});
           break;
         default:
           break;
@@ -1973,6 +2091,7 @@ public:
           if (profiled->first != ~0u)
             profiled->first = uint32_t(attachment.start_of_encoder_sample_index);
         }
+        Release(current);
         current = current->next;
         // what an application's pass has filled may be what a deserialized top-level structure waited for
         for (size_t i = 0; !own && i < unresolved_.size();) {
@@ -2078,10 +2197,15 @@ public:
     // encoder (NextSync), and so is a render pass's work before it
     auto end = [&](auto &encoder) {
       if constexpr (Metal4)
-        if (!sync.update.handle || current->type == EncoderType::Render || current->type == EncoderType::Clear)
+        if (!sync.update.handle || current->type == EncoderType::Render || current->type == EncoderType::Clear) {
+          if (sync.era.handle && !sync.update.handle)
+            encoder.alsoUpdateFence(sync.era);
           return encoder.endSegment();
+        }
       if (sync.update.handle)
         encoder.updateFence(sync.update);
+      if (sync.era.handle)
+        encoder.updateFence(sync.era);
       encoder.endEncoding();
     };
     switch (current->type) {
@@ -2097,6 +2221,8 @@ public:
           return;
         if (open.update.handle)
           encoder.updateFence(open.update, WMTRenderStageFragment);
+        if (open.era.handle)
+          encoder.updateFence(open.era, WMTRenderStageFragment);
         encoder.endEncoding();
         open = {};
       };
@@ -2259,7 +2385,7 @@ public:
         encoder.setObjectBuffer(sparse_mappings, 0, kSparseBufferArgumentIndex);
         encoder.setMeshBuffer(sparse_mappings, 0, kSparseBufferArgumentIndex);
       }
-      open.update = sync.update;
+      open.update = sync.update, open.era = sync.era;
       if (keep)
         open.encoder = encoder;
       draw(encoder);
@@ -2272,7 +2398,7 @@ public:
       if constexpr (Metal4) {
         cmdbuf.encodeComputePass(
             attachment.sample_buffer ? &attachment : nullptr, sync.waits, sync.wait_count,
-            std::array{std::pair<const void *, uint32_t>(&data->cmd_head, WMTMetal4Blit)}, sync.update
+            std::array{std::pair<const void *, uint32_t>(&data->cmd_head, WMTMetal4Blit)}, sync.update, sync.era
         );
         break;
       }
@@ -2302,7 +2428,7 @@ public:
               attachment.sample_buffer ? &attachment : nullptr, sync.waits, sync.wait_count,
               std::array{std::pair<const void *, uint32_t>(bind ? &binding : nullptr, WMTMetal4Compute),
                          std::pair<const void *, uint32_t>(&data->cmd_head, WMTMetal4Compute)},
-              sync.update
+              sync.update, sync.era
           );
           break;
         }
@@ -2395,6 +2521,8 @@ public:
       encoder.setLabel(WMT::String::string("ResolvePass", WMTUTF8StringEncoding));
       if (sync.update.handle)
         encoder.updateFence(sync.update, WMTRenderStageFragment);
+      if (sync.era.handle)
+        encoder.updateFence(sync.era, WMTRenderStageFragment);
       encoder.endEncoding();
 
       break;
@@ -2484,13 +2612,23 @@ public:
     }
     // the passes' waits and updates are the queue's, in their order
     std::vector<PassSync> syncs;
+    std::vector<EncoderData *> chain;
     syncs.reserve(passes.size());
     going = false;
     for (size_t i = 0; i < passes.size(); i++) {
       auto pass = passes[i].first;
       if (pass_ordered[i])
         order_next_ = true;
-      syncs.push_back(going || pass->type == EncoderType::ResolveTimestamps ? PassSync{} : NextSync(pass));
+      // the passes that go on in this one (`part`)
+      chain.clear();
+      for (auto q = i + 1; kept[i] && !going && q < passes.size(); q++)
+        if (passes[q].first->type != EncoderType::Null) {
+          chain.push_back(passes[q].first);
+          if (!kept[q])
+            break;
+        }
+      syncs.push_back(going || pass->type == EncoderType::ResolveTimestamps ? PassSync{} : NextSync(pass, chain));
+      Release(pass);
       if (pass->type == EncoderType::Render)
         going = kept[i];
     }

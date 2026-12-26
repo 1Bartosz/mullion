@@ -18,6 +18,10 @@
 
 #pragma once
 
+#include <cstdio>
+#include <cstdlib>
+#include <mutex>
+#include <string>
 #include "d3d12_pageable.hpp"
 #include <deque>
 #include "airconv_ray.h"
@@ -26,6 +30,27 @@
 #include "mullion_ring_bump_allocator.hpp"
 
 namespace mullion {
+
+// W3_BARRIER_LOG=<folder>: while <folder>/on exists, what the lists record and run goes to <folder>/log.txt
+inline const char *
+BarrierLogDir() {
+  static const char *dir = getenv("W3_BARRIER_LOG");
+  return dir;
+}
+// W3_EARLY_VERTICES=1: the vertex stages of a render pass wait for the work that made ready what they read, not for all
+// before the pass
+inline bool
+EarlyVertices() {
+  static const bool on = [] { auto v = getenv("W3_EARLY_VERTICES"); return v && *v == '1'; }();
+  return on;
+}
+inline void
+AppendBarrierLog(const std::string &text) {
+  static std::mutex lock;
+  std::lock_guard guard(lock);
+  if (FILE *f = fopen((std::string(BarrierLogDir()) + "/log.txt").c_str(), "a"))
+    fwrite(text.data(), 1, text.size(), f), fclose(f);
+}
 
 struct IndirectComputeCommandData {
   uint64_t cmd_buf;

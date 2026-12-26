@@ -7378,7 +7378,8 @@ API_AVAILABLE(macos(26.0)) metal4_compute(MullionMetal4Encoder *state, const str
       struct wmtcmd_compute_fence_op *body = (struct wmtcmd_compute_fence_op *)next;
       [encoder updateFence:(id<MTLFence>)body->fence
           afterEncoderStages:MTLStageDispatch | MTLStageBlit | MTLStageAccelerationStructure];
-      state->overlaps = true;
+      if (!body->also)
+        state->overlaps = true;
       break;
     }
     case WMTComputeCommandSetVisibleFunctionTable: {

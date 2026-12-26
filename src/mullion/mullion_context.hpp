@@ -155,6 +155,12 @@ enum class PassOverlap : uint8_t {
   Shared,
 };
 
+// a resource by the address of what holds its memory (a Texture, a BufferAllocation), in a pass's list
+struct ResourceNote {
+  const void *resource;
+  ResourceNote *next;
+};
+
 struct EncoderData {
   EncoderType type;
   EncoderData *next = nullptr;
@@ -173,6 +179,13 @@ struct EncoderData {
   // fragments wait for that group, and its vertices for the one before ("a GPU can run the vertex stage of a pass
   // while the fragment stage waits until another pass updates a fence", MTLFence)
   bool late = false;
+  // W3_EARLY_VERTICES: what barriers after the pass, or its own copies, made ready to read (or any resource,
+  // `releases_all`): what follows may read it once the work up to this pass is done
+  ResourceNote *released = nullptr;
+  bool releases_all = false;
+  // what the vertex stages of a render pass read, when all of it is known
+  ResourceNote *vertex_reads = nullptr;
+  enum class Vertices : uint8_t { None, Known, Unknown } vertices = Vertices::None;
 };
 
 struct GSDispatchArgumentsMarshal {

@@ -1162,7 +1162,9 @@ struct wmtcmd_compute_settexture {
 
 struct wmtcmd_compute_fence_op {
   enum WMTComputeCommandType type;
-  uint16_t reserved[3];
+  // an update beside the fence a Metal 4 buffer's compute encoder updates as it ends, which it still does
+  uint16_t also;
+  uint16_t reserved[2];
   struct WMTMemoryPointer next;
   obj_handle_t fence;
 };

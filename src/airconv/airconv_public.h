@@ -246,6 +246,10 @@ struct MTL_SHADER_REFLECTION {
   uint32_t OutputPrimitive;
   /* a mesh or amplification shader's payload, in bytes, as its metadata declares it */
   uint32_t MeshPayloadSize;
+  /* the registers of its SRVs and constant buffers, of any space, where the masks above have their range ids from
+     shader model 5.1 on: the last bit of each stands for those past it too */
+  uint64_t SRVRegisters[2];
+  uint64_t ConstantBufferRegisters;
 };
 
 #if defined(__LP64__) || defined(_WIN64)

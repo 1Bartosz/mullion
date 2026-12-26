@@ -1,3 +1,6 @@
+#include <unordered_set>
+#include <cstdio>
+#include <mutex>
 /*
  * Copyright 2026 Feifan He for CodeWeavers
  *
@@ -249,6 +252,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   void
   RootArgumentsChanged(DirtyState dirty) {
     dirty_state_.set(dirty);
+    root_changes_++;
     (dirty == DirtyState::GraphicsRootArguments ? rootarg_graphics_uploaded_ : rootarg_compute_uploaded_).buffer = 0;
   }
 
@@ -348,6 +352,272 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   std::vector<const Texture *> overlap_targets_;
   // borrowed until the next potential reader or the end of recording
   std::unordered_map<const TextureAllocation *, RenderEncoderData *> stores_;
+  // the list's part of W3_BARRIER_LOG (BarrierLogDir)
+  std::string blog_;
+  bool blog_on_ = false;
+  std::unordered_set<std::string> bseen_;
+  MTLD3D12DescriptorHeap *blog_heap_ = nullptr;
+  void
+  StartBarrierLog() {
+    blog_.clear(), bseen_.clear();
+    blog_on_ = false;
+    if (BarrierLogDir())
+      if (FILE *on = fopen((std::string(BarrierLogDir()) + "/on").c_str(), "r"))
+        blog_on_ = true, fclose(on);
+  }
+  void
+  FlushBarrierLog() {
+    if (!blog_on_)
+      return;
+    AppendBarrierLog(str::format("LIST ", (void *)static_cast<ID3D12GraphicsCommandList *>(this), "\n", blog_));
+    blog_.clear();
+  }
+  uint64_t
+  LogPass() {
+    return allocator_->encoder_current ? allocator_->encoder_current->id : 0;
+  }
+  void
+  LogOnce(const std::string &line) {
+    if (bseen_.insert(line).second)
+      blog_ += line;
+  }
+  static const void *
+  LogId(ID3D12Resource *resource) {
+    auto r = static_cast<MTLD3D12Resource *>(resource);
+    return !r ? nullptr : r->texture ? (const void *)r->texture.ptr() : r->buffer ? (const void *)r->buffer->current() : nullptr;
+  }
+  void
+  LogCopy(ID3D12Resource *dst, ID3D12Resource *src) {
+    Released(dst);
+    if (blog_on_)
+      LogOnce(str::format("COPY ", LogPass(), " ", LogId(dst), " ", LogId(src), "\n"));
+  }
+  // what the root arguments of a draw or dispatch reach: stage visibility, register, resource
+  void
+  LogReads(MTLD3D12RootSignature *rs, const uint64_t *staging, const std::string &name) {
+    if (!blog_on_ || !rs)
+      return;
+    std::string shaders;
+    for (size_t at = 0; at < name.size(); at = name.find(' ', at) == std::string::npos ? name.size() : name.find(' ', at) + 1)
+      shaders += (shaders.empty() ? "" : "+") + name.substr(at, 8);
+    auto id = LogPass();
+    auto line = [&](int visibility, char kind, UINT reg, UINT space, char what, const void *to) {
+      if (to)
+        LogOnce(str::format("R ", id, " ", shaders, " v", visibility, " ", kind, reg, ".", space, " ", what, " ", to, "\n"));
+    };
+    LogOnce(str::format("DRAW ", id, " ", shaders, "\n"));
+    auto at_address = [&](uint64_t va) -> const void * {
+      uint64_t offset;
+      return va ? LookupBuffer(va, &offset) : nullptr;
+    };
+    D3D12_GPU_DESCRIPTOR_HANDLE start{};
+    D3D12_DESCRIPTOR_HEAP_DESC heap{};
+    if (blog_heap_)
+      blog_heap_->GetGPUDescriptorHandleForHeapStart(&start), blog_heap_->GetDesc(&heap);
+    for (size_t i = 0; i < rs->Logged.size(); i++) {
+      auto &p = rs->Logged[i];
+      uint64_t value = staging[rs->SlotQwordOffsets[i]];
+      switch (p.type) {
+      case D3D12_ROOT_PARAMETER_TYPE_CBV: line(p.visibility, 'b', p.reg, p.space, 'b', at_address(value)); break;
+      case D3D12_ROOT_PARAMETER_TYPE_SRV: line(p.visibility, 't', p.reg, p.space, 'b', at_address(value)); break;
+      case D3D12_ROOT_PARAMETER_TYPE_UAV: line(p.visibility, 'u', p.reg, p.space, 'b', at_address(value)); break;
+      case D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE: {
+        if (!start.ptr || value < start.ptr)
+          break;
+        uint64_t first = (value - start.ptr) >> EMBEDDED_DESCRIPTOR_HANDLE::kIncrementBits, next = 0;
+        for (auto &range : p.ranges) {
+          uint64_t from = range.OffsetInDescriptorsFromTableStart == D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND
+                              ? next : range.OffsetInDescriptorsFromTableStart;
+          next = from + range.NumDescriptors;
+          if (range.RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER)
+            continue;
+          char kind = range.RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV ? 't'
+                      : range.RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_UAV ? 'u' : 'b';
+          for (UINT k = 0; k < std::min<UINT>(range.NumDescriptors, 128) && first + from + k < heap.NumDescriptors; k++) {
+            auto &d = blog_heap_->GetDescriptor(UINT(first + from + k));
+            const void *to = nullptr;
+            char what = 'b';
+            auto buffer = [](Buffer *b) -> const void * { return b ? b->current() : nullptr; };
+            switch (d.type) {
+            case ShaderVisibleDescriptorType::SRVTexture: to = d.SRVTexture.texture, what = 't'; break;
+            case ShaderVisibleDescriptorType::UAVTexture: to = d.UAVTexture.texture, what = 't'; break;
+            case ShaderVisibleDescriptorType::ConstantBuffer: to = at_address(d.ConstantBuffer.address); break;
+            case ShaderVisibleDescriptorType::UAVTexelBuffer: to = buffer(d.UAVTexelBuffer.buffer); break;
+            case ShaderVisibleDescriptorType::SRVTexelBuffer: to = buffer(d.SRVTexelBuffer.buffer); break;
+            case ShaderVisibleDescriptorType::UAVBuffer: to = buffer(d.UAVBuffer.buffer); break;
+            case ShaderVisibleDescriptorType::SRVBuffer: to = buffer(d.SRVBuffer.buffer); break;
+            default: break;
+            }
+            line(p.visibility, kind, range.BaseShaderRegister + k, range.RegisterSpace, what, to);
+          }
+        }
+        break;
+      }
+      default: break;
+      }
+    }
+  }
+  // W3_EARLY_VERTICES. the pass each resource was last noted a vertex read of, by its id
+  std::unordered_map<const void *, uint64_t> vertex_seen_;
+  // the state the last draw's reads were noted with: nothing to do while it stays
+  struct {
+    uint64_t pass = 0, roots = 0;
+    const void *pipeline = nullptr, *signature = nullptr, *heap = nullptr;
+    uint64_t buffers = 0;
+  } vertex_noted_;
+  uint64_t root_changes_ = 0, input_changes_ = 0;
+  // the buffers addresses were found in: their first byte and the one past the last, by the address's high bits
+  struct {
+    uint64_t begin = 0, end = 0;
+    BufferAllocation *buffer = nullptr;
+  } va_near_[64];
+
+  void
+  Note(ResourceNote *&list, const void *resource) {
+    list = new (allocator_->AllocateCPUHeap(sizeof(ResourceNote), alignof(ResourceNote))) ResourceNote{resource, list};
+  }
+
+  // what follows may read the resource (all: null) after the work so far
+  void
+  Released(ID3D12Resource *resource) {
+    if (!EarlyVertices())
+      return;
+    auto pass = allocator_->encoder_current ? allocator_->encoder_current : allocator_->encoder_last;
+    if (auto id = LogId(resource))
+      Note(pass->released, id);
+    else
+      pass->releases_all = true;
+  }
+
+  void
+  ReleasedBy(UINT Count, const D3D12_RESOURCE_BARRIER *barriers) {
+    if (!EarlyVertices())
+      return;
+    for (auto &barrier : std::span(barriers, Count))
+      if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING)
+        Released(barrier.Aliasing.pResourceAfter);
+      else if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV)
+        Released(barrier.UAV.pResource);
+      else if (!(barrier.Flags & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY) &&
+               barrier.Transition.StateAfter != D3D12_RESOURCE_STATE_COPY_DEST)
+        Released(barrier.Transition.pResource);
+  }
+
+  void
+  ForgetNear() {
+    for (auto &near : va_near_)
+      near = {};
+  }
+
+  const void *
+  BufferNear(uint64_t va) {
+    auto &near = va_near_[(va >> 16) % std::size(va_near_)];
+    if (va >= near.begin && va < near.end)
+      return near.buffer;
+    uint64_t offset, end;
+    auto buffer = device_->LookupBufferByVA(va, &offset, allocator_->buffer_aliases_, &end);
+    if (buffer && va < end)
+      near = {va, end, buffer};
+    return buffer;
+  }
+
+  // what the vertex stages of the draw just prepared read
+  void
+  NoteVertexReads(bool unknown) {
+    auto pass = allocator_->encoder_current;
+    if (!EarlyVertices() || pass->vertices == EncoderData::Vertices::Unknown)
+      return;
+    auto &pso = *pso_graphics_.ptr();
+    auto rs = rootsig_graphics_.ptr();
+    if (unknown || pso.mesh_shader || pso.vertex_uavs || pso.stream_output || predication_region_ || !rs ||
+        rs->ResourceHeapQword != ~0u) {
+      pass->vertices = EncoderData::Vertices::Unknown;
+      return;
+    }
+    pass->vertices = EncoderData::Vertices::Known;
+    decltype(vertex_noted_) state{pass->id, root_changes_, &pso, rs, blog_heap_, input_changes_};
+    if (state.pass == vertex_noted_.pass && state.roots == vertex_noted_.roots && state.pipeline == vertex_noted_.pipeline &&
+        state.signature == vertex_noted_.signature && state.heap == vertex_noted_.heap && state.buffers == vertex_noted_.buffers)
+      return;
+    vertex_noted_ = state;
+    auto read = [&](const void *resource) {
+      if (!resource)
+        return;
+      auto &seen = vertex_seen_[resource];
+      if (seen != pass->id)
+        seen = pass->id, Note(pass->vertex_reads, resource);
+    };
+    auto address = [&](uint64_t va) {
+      if (va)
+        read(BufferNear(va));
+    };
+    auto srv = [&](uint64_t reg) { return pso.vertex_srvs[std::min<uint64_t>(reg, 127) / 64] >> (std::min<uint64_t>(reg, 127) % 64) & 1; };
+    auto cbv = [&](uint64_t reg) { return pso.vertex_cbvs >> std::min<uint64_t>(reg, 63) & 1; };
+    for (uint32_t slots = pso.slot_mask; slots; slots &= slots - 1)
+      address(vertex_buffers_[std::countr_zero(slots)].BufferLocation);
+    address(index_buffer_address);
+    D3D12_GPU_DESCRIPTOR_HANDLE start{};
+    D3D12_DESCRIPTOR_HEAP_DESC heap{};
+    if (blog_heap_)
+      blog_heap_->GetGPUDescriptorHandleForHeapStart(&start), blog_heap_->GetDesc(&heap);
+    for (size_t i = 0; i < rs->Logged.size(); i++) {
+      auto &p = rs->Logged[i];
+      if (p.visibility == D3D12_SHADER_VISIBILITY_PIXEL)
+        continue;
+      uint64_t value = rootarg_graphics_staging_[rs->SlotQwordOffsets[i]];
+      if (p.type == D3D12_ROOT_PARAMETER_TYPE_CBV && cbv(p.reg))
+        address(value);
+      else if (p.type == D3D12_ROOT_PARAMETER_TYPE_SRV && srv(p.reg))
+        address(value);
+      else if (p.type == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
+        uint64_t first = (value - start.ptr) >> EMBEDDED_DESCRIPTOR_HANDLE::kIncrementBits, next = 0;
+        bool there = start.ptr && value >= start.ptr;
+        for (auto &range : p.ranges) {
+          uint64_t from = range.OffsetInDescriptorsFromTableStart == D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND
+                              ? next : range.OffsetInDescriptorsFromTableStart;
+          next = from + range.NumDescriptors;
+          bool buffers = range.RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_CBV;
+          if (!buffers && range.RangeType != D3D12_DESCRIPTOR_RANGE_TYPE_SRV)
+            continue;
+          for (uint64_t k = 0; k < range.NumDescriptors; k++) {
+            uint64_t reg = range.BaseShaderRegister + k;
+            if (!(buffers ? cbv(reg) : srv(reg)))
+              continue;
+            // an array of any length (which of it is read is the shader's to say), or a table outside the heap set
+            if (k >= 256 || !there) {
+              pass->vertices = EncoderData::Vertices::Unknown;
+              return;
+            }
+            if (first + from + k >= heap.NumDescriptors)
+              break;
+            auto &d = blog_heap_->GetDescriptor(UINT(first + from + k));
+            switch (d.type) {
+            case ShaderVisibleDescriptorType::SRVTexture: read(d.SRVTexture.texture); break;
+            case ShaderVisibleDescriptorType::ConstantBuffer: address(d.ConstantBuffer.address); break;
+            case ShaderVisibleDescriptorType::SRVTexelBuffer:
+              read(d.SRVTexelBuffer.buffer ? d.SRVTexelBuffer.buffer->current() : nullptr); break;
+            case ShaderVisibleDescriptorType::SRVBuffer:
+              read(d.SRVBuffer.buffer ? d.SRVBuffer.buffer->current() : nullptr); break;
+            default: break;
+            }
+          }
+        }
+      }
+    }
+  }
+  void
+  LogDraw() {
+    if (!blog_on_)
+      return;
+    LogReads(rootsig_graphics_.ptr(), rootarg_graphics_staging_, pso_graphics_->name);
+    auto id = LogPass();
+    uint64_t offset;
+    for (unsigned i = 0; i < vertex_buffers_.size(); i++)
+      if ((pso_graphics_->slot_mask >> i & 1) && vertex_buffers_[i].BufferLocation)
+        LogOnce(str::format("IA ", id, " ", (void *)LookupBuffer(vertex_buffers_[i].BufferLocation, &offset), "\n"));
+    if (index_buffer_address)
+      LogOnce(str::format("IA ", id, " ", (void *)LookupBuffer(index_buffer_address, &offset), "\n"));
+  }
   // an ordering point since the last pass a draw or dispatch began that the vertex stages of draws after it may
   // depend on (EncoderData::late)
   bool vertex_order_ = false;
@@ -382,6 +652,19 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
     // only barriers whose work after them is pixel shading, render targets or depth since the last such pass
     pass->late = !first && !follows && plain_pass_ && allocator_->encoder_last == plain_pass_ && !vertex_order_ &&
                  pass->type == EncoderType::Render;
+    if (blog_on_) {
+      char line[256];
+      std::string between;
+      for (auto e = plain_pass_ ? plain_pass_->next : nullptr; e && e != pass; e = e->next)
+        between += str::format(int(e->type), ",");
+      snprintf(line, sizeof line, "PASS %llu type %d late %d overlap %d first %d follows %d vertex_order %d between [%s] targets", (unsigned long long)pass->id, int(pass->type),
+               int(pass->late), int(pass->overlap), int(first), int(follows), int(vertex_order_), between.substr(0, 60).c_str());
+      blog_ += line;
+      for (auto t : targets)
+        if (t)
+          blog_ += str::format(" ", t->width(), "x", t->height(), ":", int(t->pixelFormat()), "=", (const void *)t);
+      blog_ += "\n";
+    }
     vertex_order_ = false;
     for (auto texture : targets)
       if (texture)
@@ -916,7 +1199,7 @@ public:
     index_type = {};
     index_offset = 0;
     index_view_ = {};
-    va_found_ = nullptr;
+    va_found_ = nullptr, ForgetNear();
     ForgetBuffers();
 
     dirty_state_.clrAll();
@@ -940,6 +1223,8 @@ public:
     order_serial_ = 0;
     overlap_targets_.clear();
     named_.clear();
+    StartBarrierLog();
+    vertex_seen_.clear(), vertex_noted_ = {}, blog_heap_ = nullptr;
     hoisted_ = nullptr;
     hoisted_for_ = nullptr;
     structure_run_ = {};
@@ -1051,6 +1336,7 @@ public:
         recording_error_ = E_FAIL;
     }
     pending_pipelines_.clear();
+    FlushBarrierLog();
     HRESULT hr = allocator_->EndRecord(&encoder_count);
     recorded_on = allocator_.ptr();
     if (SUCCEEDED(recording_error_))
@@ -1186,6 +1472,12 @@ public:
 
   void
   RemovePass(RenderEncoderData *pass) {
+    // what was ready after it is after the pass before it: what the pass wrote itself, its targets, another barrier
+    // lets a vertex stage read
+    auto keeps = pass->previous;
+    keeps->releases_all |= pass->releases_all;
+    while (auto note = pass->released)
+      pass->released = note->next, note->next = keeps->released, keeps->released = note;
     pass->previous->next = pass->next;
     if (auto next = pass->next) {
       if (next->type == EncoderType::Clear || next->type == EncoderType::Render) {
@@ -1859,6 +2151,8 @@ public:
     // stream output appends in the order of the draws, across passes too
     if (pso_graphics_->stream_output)
       OrderingPoint();
+    NoteVertexReads(SkipResourceBinding);
+    LogDraw();
     return DrawCallStatus::Ordinary;
   }
 
@@ -2496,6 +2790,8 @@ public:
         device_->NamePass(allocator_->encoder_current, pso_compute_->name, pipeline);
     }
     BindComputeRootArguments(SkipResourceBinding);
+    if (blog_on_ && pso_compute_)
+      LogReads(rootsig_compute_.ptr(), rootarg_compute_staging_, pso_compute_->name);
     return true;
   }
 
@@ -2811,6 +3107,7 @@ public:
     Hoisted hoisted{this};
     if (!PreCopy(hoisted, pDstBuffer, 0, pSrcBuffer, 0))
       return;
+    LogCopy(pDstBuffer, pSrcBuffer);
 
     obj_handle_t src = static_cast<MTLD3D12Resource *>(pSrcBuffer)->buffer->current()->buffer();
     obj_handle_t dst = static_cast<MTLD3D12Resource *>(pDstBuffer)->buffer->current()->buffer();
@@ -2955,6 +3252,7 @@ public:
         return;
     } else if (!PreBlit())
       return;
+    LogCopy(pDst->pResource, pSrc->pResource);
 
     uint32_t src_level = 0, src_slice = 0, src_planar = 0;
     uint32_t dst_level = 0, dst_slice = 0, dst_planar = 0;
@@ -3235,6 +3533,7 @@ public:
         return;
     } else if (!PreBlit())
       return;
+    LogCopy(pDstResource, pSrcResource);
 
     if (DstDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
       auto &cmd_cp = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
@@ -3680,6 +3979,7 @@ public:
       if (barrier.Transition.StateBefore & (D3D12_RESOURCE_STATE_UNORDERED_ACCESS | D3D12_RESOURCE_STATE_RENDER_TARGET))
         SyncTwins(barrier.Transition.pResource, barrier.Transition.Subresource, true);
     }
+    ReleasedBy(Count, barriers);
   }
 
   void
@@ -3698,6 +3998,21 @@ public:
                                   D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE;
     enum class Scope { None, Pixels, All, Aliasing };
     auto scope = Scope::None;
+    if (blog_on_)
+      for (auto &barrier : std::span(barriers, Count)) {
+        char line[200];
+        if (barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
+          snprintf(line, sizeof line, "  BAR type %d %p\n", int(barrier.Type), LogId(barrier.UAV.pResource));
+        } else {
+          D3D12_RESOURCE_DESC d{};
+          if (barrier.Transition.pResource)
+            d = barrier.Transition.pResource->GetDesc();
+          snprintf(line, sizeof line, "  BAR %p %llux%u f%d dim%d %x->%x flags %d\n", LogId(barrier.Transition.pResource),
+                   (unsigned long long)d.Width, d.Height, int(d.Format), int(d.Dimension), unsigned(barrier.Transition.StateBefore),
+                   unsigned(barrier.Transition.StateAfter), int(barrier.Flags));
+        }
+        blog_ += line;
+      }
     for (auto &barrier : std::span(barriers, Count)) {
       if (barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
         scope = barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING ? Scope::Aliasing : std::max(scope, Scope::All);
@@ -3732,7 +4047,7 @@ public:
     // application's memory, and through another resource only with what the queue encodes for an aliasing barrier
     // between them (EncoderType::Settle; d3d12_sparse_remap, d3d12_alias_imported)
     if (scope == Scope::Aliasing && (device_->HasSparseBuffers() || device_->ImportedAliases())) {
-      va_found_ = nullptr;
+      va_found_ = nullptr, ForgetNear();
       // in a pass that keeps going, the work before it and its draws before the barrier are ordered before its draws
       // after it, and what it stores before the work after it: one Settle before the pass and one after it, however
       // many barriers it has (Starfield's 300 a frame were as many passes, each loading and storing its targets)
@@ -3754,7 +4069,7 @@ public:
     bool ordered = false;
     for (auto &barrier : std::span(barriers, Count)) {
       if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING)
-        clear_joinable_ = false, va_found_ = nullptr;
+        clear_joinable_ = false, va_found_ = nullptr, ForgetNear();
       if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION)
         BarrierLeaves(barrier.Transition.pResource, barrier.Transition.Subresource,
                       barrier.Flags & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY ? D3D12_RESOURCE_STATES(0)
@@ -3804,6 +4119,8 @@ public:
       D3D12_GPU_DESCRIPTOR_HANDLE start;
       Heaps[i]->GetDesc(&desc);
       Heaps[i]->GetGPUDescriptorHandleForHeapStart(&start);
+      if (desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+        blog_heap_ = static_cast<MTLD3D12DescriptorHeap *>(Heaps[i]);
       (desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER ? sampler_heap_ : resource_heap_) = start.ptr;
     }
     WriteHeapArguments(rootsig_graphics_.ptr(), rootarg_graphics_staging_, DirtyState::GraphicsRootArguments);
@@ -3977,10 +4294,12 @@ public:
     index_view_ = index_buffer_allocation ? *pView : D3D12_INDEX_BUFFER_VIEW{};
     if (index_buffer_allocation) {
       index_buffer_address = pView->BufferLocation;
+      input_changes_++;
       index_buffer = index_buffer_allocation->buffer();
       index_type = pView->Format == DXGI_FORMAT_R32_UINT ? WMTIndexTypeUInt32 : WMTIndexTypeUInt16;
     } else {
       index_buffer_address = 0;
+      input_changes_++;
       index_buffer = {};
       index_type = {};
       index_offset = {};
@@ -4000,7 +4319,7 @@ public:
     if (!memcmp(&vertex_buffers_[StartSlot], Views, Count * sizeof(*Views)))
       return;
     for (unsigned Slot = StartSlot; Slot < StartSlot + Count; Slot++) {
-      vertex_buffers_[Slot] = Views[Slot - StartSlot];
+      vertex_buffers_[Slot] = Views[Slot - StartSlot], input_changes_++;
     }
     dirty_state_.set(DirtyState::VertexBuffer);
   };
@@ -4479,6 +4798,8 @@ public:
     if (RejectInRenderPass())
       return;
     PredicatedPasses predicated(this);
+    if (blog_on_)
+      blog_ += str::format("CLR ", LogPass(), " ", LogId(pResource), "\n");
     auto [Heap, Index] = GetShaderVisibleDescriptorHeap(device_, CpuHandle);
     auto &Descriptor = Heap->GetDescriptor(Index);
     auto color = std::array<uint32_t, 4>({Values[0], Values[1], Values[2], Values[3]});
@@ -4525,6 +4846,8 @@ public:
     if (RejectInRenderPass())
       return;
     PredicatedPasses predicated(this);
+    if (blog_on_)
+      blog_ += str::format("CLR ", LogPass(), " ", LogId(pResource), "\n");
     auto [Heap, Index] = GetShaderVisibleDescriptorHeap(device_, CpuHandle);
     auto &Descriptor = Heap->GetDescriptor(Index);
     auto color = std::array<float, 4>({Values[0], Values[1], Values[2], Values[3]});
@@ -4936,6 +5259,8 @@ public:
     if (!arg_buffer || !arg_buffer->buffer)
       return;
     auto ArgBufferAddress = arg_buffer->buffer->current()->gpuAddress() + ArgBufferOffset;
+    if (blog_on_)
+      blog_ += str::format("IND ", LogPass(), " ", LogId(arg_buffer), "\n");
     uint64_t CountBufferAddress = 0;
     if (auto count_buffer = static_cast<MTLD3D12Resource *>(pCountBuffer)) {
       if (!count_buffer->buffer)
@@ -5079,6 +5404,8 @@ public:
     if (status != DrawCallStatus::Ordinary) {
       IMPLEMENT_ME // TODO: (potential) emulated pipeline
     }
+    // the arguments and the resolvers before the pass
+    allocator_->encoder_current->vertices = EncoderData::Vertices::Unknown;
 
     // a few commands that only draw, with no count for the GPU to read and nothing a resolver counts, are Metal's own
     // indirect draws of the arguments where they are (they are D3D12_DRAW_ARGUMENTS, as in DrawInstanced): no
@@ -5299,7 +5626,7 @@ public:
       return;
     for (unsigned slot = 0; slot < vertex_buffers_.size(); slot++)
       if (sig->ResetVertexBuffers & (1u << slot))
-        vertex_buffers_[slot] = {};
+        vertex_buffers_[slot] = {}, input_changes_++, root_changes_++;
     if (sig->UpdateIndexBuffer)
       IASetIndexBuffer(nullptr);
     dirty_state_.set(DirtyState::VertexBuffer);
@@ -6623,6 +6950,7 @@ public:
   void
   OrderEnhancedBarriers(UINT32 NumBarrierGroups, const D3D12_BARRIER_GROUP *pBarrierGroups) {
     WriteMarkers();
+    Released(nullptr);
     barrier_serial_++;
     constexpr auto pixels =
         D3D12_BARRIER_SYNC_PIXEL_SHADING | D3D12_BARRIER_SYNC_DEPTH_STENCIL | D3D12_BARRIER_SYNC_RENDER_TARGET;
@@ -6666,7 +6994,7 @@ public:
         activates |= before == D3D12_BARRIER_ACCESS_NO_ACCESS;
       }
     if (aliasing)
-      clear_joinable_ = false, va_found_ = nullptr;
+      clear_joinable_ = false, va_found_ = nullptr, ForgetNear();
     if (activates && (device_->HasSparseBuffers() || device_->ImportedAliases())) {
       clears_.clear();
       named_.clear();

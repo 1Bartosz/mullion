@@ -2164,6 +2164,17 @@ static int SM50InitializeUncached(
   }
 
   if (pRefl) {
+    pRefl->SRVRegisters[0] = pRefl->SRVRegisters[1] = pRefl->ConstantBufferRegisters = 0;
+    auto registers = [](const ResourceRange &range, uint64_t *mask, uint32_t count) {
+      for (uint64_t i = 0; i < std::max(range.size, 1u) && i < count; i++) {
+        auto at = std::min<uint64_t>(uint64_t(range.lower_bound) + i, count - 1);
+        mask[at / 64] |= 1ull << (at % 64);
+      }
+    };
+    for (auto &[_, srv] : shader_info->srvMap)
+      registers(srv.range, pRefl->SRVRegisters, 128);
+    for (auto &[_, cbv] : shader_info->cbufferMap)
+      registers(cbv.range, &pRefl->ConstantBufferRegisters, 64);
     pRefl->ConstanttBufferTableBindIndex =
       sm50_shader->args_reflection_cbuffer.size() > 0 ? 29 : ~0u;
     pRefl->ArgumentBufferBindIndex =
