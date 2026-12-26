@@ -5063,6 +5063,7 @@ _MTLAccelerationStructureCommandEncoder_encodeCommands(void *obj) {
       default:
         assert(!next->type && "unhandled acceleration structure command type");
         break;
+      case WMTAccelerationStructureCommandBuildInScratch:
       case WMTAccelerationStructureCommandBuild: {
         struct wmtcmd_accelerationstructure_build *body = (struct wmtcmd_accelerationstructure_build *)next;
         MTLAccelerationStructureDescriptor *desc = acceleration_structure_descriptor(&body->info);
@@ -7662,6 +7663,9 @@ API_AVAILABLE(macos(26.0)) metal4_acceleration(MullionMetal4Encoder *state, cons
       default:
         assert(!next->type && "unhandled acceleration structure command type");
         break;
+      case WMTAccelerationStructureCommandBuildInScratch:
+        [state->owner->transient addObject:(id<MTLBuffer>)((const struct wmtcmd_accelerationstructure_build *)next)->scratch];
+        __attribute__((fallthrough));
       case WMTAccelerationStructureCommandBuild: {
         struct wmtcmd_accelerationstructure_build *body = (struct wmtcmd_accelerationstructure_build *)next;
         metal4_resident(state->owner, (id<MTLAllocation>)body->dst);
@@ -7716,7 +7720,9 @@ API_AVAILABLE(macos(26.0)) metal4_acceleration(MullionMetal4Encoder *state, cons
     }
     next = next->next.ptr;
     // builds that touch nothing of one another need no order, and take many times longer with one
-    if (next && (enum WMTAccelerationStructureCommandType)next->type == WMTAccelerationStructureCommandBuild &&
+    if (next &&
+        ((enum WMTAccelerationStructureCommandType)next->type == WMTAccelerationStructureCommandBuild ||
+         (enum WMTAccelerationStructureCommandType)next->type == WMTAccelerationStructureCommandBuildInScratch) &&
         ((const struct wmtcmd_accelerationstructure_build *)next)->together)
       continue;
     [encoder barrierAfterEncoderStages:MTLStageAccelerationStructure
