@@ -136,6 +136,18 @@ struct ShaderVisibleDescriptorCPUStorage {
   };
 
   ShaderVisibleDescriptorCPUStorage() : type(ShaderVisibleDescriptorType::Null) {}
+
+  // what a constant buffer view or a shader resource view is of: a texture, a buffer or an address
+  uint64_t
+  Target() const {
+    switch (type) {
+    case ShaderVisibleDescriptorType::SRVTexture: return uint64_t(SRVTexture.texture);
+    case ShaderVisibleDescriptorType::ConstantBuffer: return ConstantBuffer.address;
+    case ShaderVisibleDescriptorType::SRVTexelBuffer: return uint64_t(SRVTexelBuffer.buffer);
+    case ShaderVisibleDescriptorType::SRVBuffer: return uint64_t(SRVBuffer.buffer);
+    default: return 0;
+    }
+  }
 };
 
 class alignas(MULLION_PAGE_SIZE) MTLD3D12DescriptorHeap : public ID3D12DescriptorHeap {

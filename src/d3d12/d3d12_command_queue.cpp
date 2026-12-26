@@ -25,6 +25,7 @@
 #include "com/com_pointer.hpp"
 #include "d3d12_acceleration_structure.hpp"
 #include "d3d12_command_allocator.hpp"
+#include "d3d12_descriptor_heap.hpp"
 #include "d3d12_device.hpp"
 #include "mullion_scaler.hpp"
 #include "d3d12_pageable.hpp"
@@ -1726,6 +1727,15 @@ public:
           for (auto pass = list.entry; pass; pass = pass->next)
             text += str::format(" ", pass->id, ":", int(pass->type));
           text += "\n";
+          // descriptors that changed between the draw's recording, when its reads were noted, and now
+          size_t same = 0;
+          for (auto pass = list.entry; pass; pass = pass->next)
+            for (auto note = pass->vertex_descriptors; note; note = note->next)
+              if (auto now = static_cast<MTLD3D12DescriptorHeap *>(note->heap)->GetDescriptor(note->index).Target(); now == note->target)
+                same++;
+              else
+                text += str::format("CHANGED ", pass->id, " ", note->index, " ", note->target, " ", now, "\n");
+          text += str::format("SAME ", same, "\n");
         }
         AppendBarrierLog(text);
       }

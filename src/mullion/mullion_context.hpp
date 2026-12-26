@@ -164,6 +164,14 @@ struct ResourceNote {
   bool since_call = false;
 };
 
+// W3_BARRIER_LOG: a descriptor a vertex stage reads through, and what it was of when the draw was recorded
+struct DescriptorNote {
+  void *heap;
+  uint32_t index;
+  uint64_t target;
+  DescriptorNote *next;
+};
+
 struct EncoderData {
   EncoderType type;
   EncoderData *next = nullptr;
@@ -188,6 +196,7 @@ struct EncoderData {
   bool releases_all = false;
   // what the vertex stages of a render pass read, when all of it is known
   ResourceNote *vertex_reads = nullptr;
+  DescriptorNote *vertex_descriptors = nullptr;
   enum class Vertices : uint8_t { None, Known, Unknown } vertices = Vertices::None;
 };
 

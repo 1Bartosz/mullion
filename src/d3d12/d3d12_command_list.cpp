@@ -626,6 +626,10 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
             if (first + from + k >= heap.NumDescriptors)
               break;
             auto &d = blog_heap_->GetDescriptor(UINT(first + from + k));
+            if (blog_on_)
+              pass->vertex_descriptors =
+                  new (allocator_->AllocateCPUHeap(sizeof(DescriptorNote), alignof(DescriptorNote)))
+                      DescriptorNote{blog_heap_, uint32_t(first + from + k), d.Target(), pass->vertex_descriptors};
             switch (d.type) {
             case ShaderVisibleDescriptorType::SRVTexture:
               read(d.SRVTexture.texture, d.SRVTexture.texture && d.SRVTexture.texture->simultaneous); break;
