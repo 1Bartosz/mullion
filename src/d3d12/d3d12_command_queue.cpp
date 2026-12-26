@@ -166,7 +166,8 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
     std::array<WMT::Reference<WMT::Fence>, kGroupPasses> fences;
   };
   std::array<Era, kEras> eras_;
-  uint64_t era_ = 0, ready_all_ = 0;
+  // and call_, the last group of the ExecuteCommandLists calls before the current one
+  uint64_t era_ = 0, ready_all_ = 0, call_ = 0;
   std::unordered_map<const void *, uint64_t> ready_;
   uint64_t early_ = 0, not_early_ = 0;
 
@@ -200,8 +201,18 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
         return;
       }
       for (auto read = part->vertex_reads; read; read = read->next)
+      {
         if (auto at = ready_.find(read->resource); at != ready_.end())
           until = std::max(until, at->second);
+        if (!read->since_call)
+          continue;
+        // of a pass that goes on in this one, the call may be a later one
+        if (i) {
+          not_early_++;
+          return;
+        }
+        until = std::max(until, call_);
+      }
     }
     // the oldest group whose fences no later one took stands for those before it
     if (era_ >= kEras)
@@ -280,6 +291,8 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
       return sync;
     }
     bool ordered_next = std::exchange(order_next_, false);
+    if (ordered_next)
+      call_ = era_;
     auto overlap = ordered_next ? PassOverlap::Ordered : pass->overlap;
     if (segment && (overlap == PassOverlap::Ordered || !group_count_ || group_count_ == kGroupPasses)) {
       WaitAll([&](WMT::Fence fence) { sync.waits[sync.wait_count++] = fence; });

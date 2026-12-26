@@ -742,6 +742,7 @@ public:
       }
       storage->centered = desc_.SampleDesc.Quality == DXGI_CENTER_MULTISAMPLE_QUALITY_PATTERN;
       storage->paired = texture_info.sample_count < desc_.SampleDesc.Count;
+      storage->simultaneous = desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
       if (pHeap || Reserved)
         storage->storage = Texture::Storage::Aliasable;
       else if (private_committed && desc_.Flags == D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET &&
@@ -1001,6 +1002,7 @@ public:
     device_->RegisterResidency(storage->current()->texture());
     storage->centered = desc_.SampleDesc.Quality == DXGI_CENTER_MULTISAMPLE_QUALITY_PATTERN;
     storage->paired = texture_info.sample_count < desc_.SampleDesc.Count;
+    storage->simultaneous = desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
     texture = std::move(storage);
 
     auto share = std::make_unique<D3D12TextureShare>();

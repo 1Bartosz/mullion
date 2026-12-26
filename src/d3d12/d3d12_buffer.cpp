@@ -103,6 +103,7 @@ public:
       buffer->rename(buffer->allocate(flags));
     if (!buffer->current()->buffer())
       return FAIL(E_OUTOFMEMORY);
+    buffer->current()->shader_writes = desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     device_->RegisterResidencyAndVA(buffer->current());
     if ((imported_ = pHeap && pHeap->memory))
       device_->ImportedBuffer(true);

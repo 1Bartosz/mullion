@@ -473,8 +473,9 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   } va_near_[64];
 
   void
-  Note(ResourceNote *&list, const void *resource) {
-    list = new (allocator_->AllocateCPUHeap(sizeof(ResourceNote), alignof(ResourceNote))) ResourceNote{resource, list};
+  Note(ResourceNote *&list, const void *resource, bool since_call = false) {
+    list = new (allocator_->AllocateCPUHeap(sizeof(ResourceNote), alignof(ResourceNote)))
+        ResourceNote{resource, list, since_call};
   }
 
   // what follows may read the resource (all: null) after the work so far
@@ -487,7 +488,26 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
       Note(pass->released, id);
     else
       pass->releases_all = true;
+    // a view may be of any of the textures that hold its contents
+    if (resource)
+      if (auto &texture = static_cast<MTLD3D12Resource *>(resource)->texture) {
+        for (auto *other : {&texture->chroma, &texture->planes, &texture->cast_twin})
+          if (*other)
+            Note(pass->released, other->ptr());
+        for (auto *others : {&texture->blocks, &texture->twins})
+          for (auto &other : *others)
+            Note(pass->released, other.ptr());
+      }
   }
+
+  // Released, once the work of the scope is recorded
+  struct ReleasedAfter {
+    MTLD3D12GraphicsCommandListImpl *list;
+    ID3D12Resource *resource;
+    ~ReleasedAfter() {
+      list->Released(resource);
+    }
+  };
 
   void
   ReleasedBy(UINT Count, const D3D12_RESOURCE_BARRIER *barriers) {
@@ -509,14 +529,18 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
       near = {};
   }
 
-  const void *
-  BufferNear(uint64_t va) {
+  // the buffer at the address; `overlaps` where several placed buffers are, which barriers may name any of
+  const BufferAllocation *
+  BufferNear(uint64_t va, bool &overlaps) {
     auto &near = va_near_[(va >> 16) % std::size(va_near_)];
     if (va >= near.begin && va < near.end)
       return near.buffer;
-    uint64_t offset, end;
+    uint64_t offset, end = 0;
+    const auto aliases = allocator_->buffer_aliases_.size();
     auto buffer = device_->LookupBufferByVA(va, &offset, allocator_->buffer_aliases_, &end);
-    if (buffer && va < end)
+    if (allocator_->buffer_aliases_.size() != aliases)
+      overlaps = true;
+    else if (buffer && va < end)
       near = {va, end, buffer};
     return buffer;
   }
@@ -525,13 +549,19 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   void
   NoteVertexReads(bool unknown) {
     auto pass = allocator_->encoder_current;
-    if (!EarlyVertices() || pass->vertices == EncoderData::Vertices::Unknown)
+    if (!EarlyVertices())
       return;
     auto &pso = *pso_graphics_.ptr();
+    if (pass->vertices == EncoderData::Vertices::Unknown) {
+      pass->releases_all |= !!pso.stream_output;
+      return;
+    }
     auto rs = rootsig_graphics_.ptr();
     if (unknown || pso.mesh_shader || pso.vertex_uavs || pso.stream_output || predication_region_ || !rs ||
         rs->ResourceHeapQword != ~0u) {
       pass->vertices = EncoderData::Vertices::Unknown;
+      // what it streams out a call after may read with no barrier
+      pass->releases_all |= !!pso.stream_output;
       return;
     }
     pass->vertices = EncoderData::Vertices::Known;
@@ -540,16 +570,21 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
         state.signature == vertex_noted_.signature && state.heap == vertex_noted_.heap && state.buffers == vertex_noted_.buffers)
       return;
     vertex_noted_ = state;
-    auto read = [&](const void *resource) {
+    bool overlaps = false;
+    auto read = [&](const void *resource, bool since_call) {
       if (!resource)
         return;
       auto &seen = vertex_seen_[resource];
       if (seen != pass->id)
-        seen = pass->id, Note(pass->vertex_reads, resource);
+        seen = pass->id, Note(pass->vertex_reads, resource, since_call);
+    };
+    auto buffer = [&](const BufferAllocation *allocation) {
+      if (allocation)
+        read(allocation, allocation->shader_writes);
     };
     auto address = [&](uint64_t va) {
       if (va)
-        read(BufferNear(va));
+        buffer(BufferNear(va, overlaps));
     };
     auto srv = [&](uint64_t reg) { return pso.vertex_srvs[std::min<uint64_t>(reg, 127) / 64] >> (std::min<uint64_t>(reg, 127) % 64) & 1; };
     auto cbv = [&](uint64_t reg) { return pso.vertex_cbvs >> std::min<uint64_t>(reg, 63) & 1; };
@@ -592,18 +627,21 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
               break;
             auto &d = blog_heap_->GetDescriptor(UINT(first + from + k));
             switch (d.type) {
-            case ShaderVisibleDescriptorType::SRVTexture: read(d.SRVTexture.texture); break;
+            case ShaderVisibleDescriptorType::SRVTexture:
+              read(d.SRVTexture.texture, d.SRVTexture.texture && d.SRVTexture.texture->simultaneous); break;
             case ShaderVisibleDescriptorType::ConstantBuffer: address(d.ConstantBuffer.address); break;
             case ShaderVisibleDescriptorType::SRVTexelBuffer:
-              read(d.SRVTexelBuffer.buffer ? d.SRVTexelBuffer.buffer->current() : nullptr); break;
+              buffer(d.SRVTexelBuffer.buffer ? d.SRVTexelBuffer.buffer->current() : nullptr); break;
             case ShaderVisibleDescriptorType::SRVBuffer:
-              read(d.SRVBuffer.buffer ? d.SRVBuffer.buffer->current() : nullptr); break;
+              buffer(d.SRVBuffer.buffer ? d.SRVBuffer.buffer->current() : nullptr); break;
             default: break;
             }
           }
         }
       }
     }
+    if (overlaps)
+      pass->vertices = EncoderData::Vertices::Unknown;
   }
   void
   LogDraw() {
@@ -3053,6 +3091,11 @@ public:
     ~CopySync() {
       list->SyncPlanes(dst, dst_subresource, false);
       list->SyncTwins(dst, dst_subresource, false);
+      // the textures beside the copy's destination took its contents just now
+      if (auto *d = static_cast<MTLD3D12Resource *>(dst);
+          d && d->texture && (d->texture->planes || d->texture->cast_twin || !d->texture->blocks.empty() ||
+                              !d->texture->twins.empty()))
+        list->Released(dst);
     }
   };
 
@@ -3598,6 +3641,7 @@ public:
     auto desc = res->GetDesc();
     auto linear = static_cast<MTLD3D12Resource *>(buffer)->buffer->current()->buffer();
     bool in = flags & D3D12_TILE_COPY_FLAG_LINEAR_BUFFER_TO_SWIZZLED_TILED_RESOURCE;
+    ReleasedAfter released{this, in ? tiled_resource : buffer};
     const UINT64 tile = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES;
     MTL_DXGI_FORMAT_DESC format{};
     UINT block = tiling.texture && SUCCEEDED(MTLQueryDXGIFormat(device_->GetMTLDevice(), desc.Format, format)) &&
@@ -5099,6 +5143,7 @@ public:
     if (!QueryCount)
       return;
     OrderingPoint();
+    ReleasedAfter released{this, pDstBuffer};
     auto dst = resource->buffer->current()->buffer();
     SumQueries();
     if (!heap->timestamps.empty()) {
@@ -5978,6 +6023,8 @@ public:
     auto allocation = LookupBuffer(VA, &offset);
     if (!allocation || !PreBlit())
       return;
+    // the address may be in several buffers
+    Released(nullptr);
     auto [Mapped, Offset] = allocator_->AllocateGPUHeap(Length, sizeof(uint64_t));
     if (allocator_->records_)
       allocator_->RecordGPUHeap(Mapped, Length, "immediate data");

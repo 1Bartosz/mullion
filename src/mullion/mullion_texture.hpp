@@ -331,6 +331,9 @@ public:
   // cross-family view so the main texture keeps Apple GPU lossless compression and is never renamed
   Rc<Texture> cast_twin;
   Texture *cast_owner = nullptr;
+  // D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS: written and read with no barrier, as a buffer
+  // (BufferAllocation::shader_writes)
+  bool simultaneous = false;
   // 0 = synced, 1 = main written, 2 = cast_twin written
   mutable std::atomic<uint8_t> cast_twin_dirty{0};
   mutable std::atomic<bool> main_writable{false};

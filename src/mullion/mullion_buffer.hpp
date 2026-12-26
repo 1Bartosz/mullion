@@ -162,6 +162,9 @@ public:
   }
 
   MULLION_RESOURCE_RESIDENCY_STATE residencyState;
+  // shaders may write it (D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS): with no barrier between the ExecuteCommandLists
+  // calls, as a buffer goes back to COMMON after each
+  bool shader_writes = false;
   uint64_t sparse_tile_bytes = 0;
   uint64_t sparse_tile_count = 0;
   small_vector<GenericAccessTracker, 1> fenceTrackers;

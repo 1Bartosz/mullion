@@ -159,6 +159,9 @@ enum class PassOverlap : uint8_t {
 struct ResourceNote {
   const void *resource;
   ResourceNote *next;
+  // a read of what a shader of an ExecuteCommandLists call before may have written with no barrier since
+  // (BufferAllocation::shader_writes)
+  bool since_call = false;
 };
 
 struct EncoderData {
