@@ -20,6 +20,7 @@
 #include "DXBCParser/DXBCUtils.h"
 #include "com/com_object.hpp"
 #include "com/com_pointer.hpp"
+#include "d3d12_command_allocator.hpp"
 #include "d3d12_device.hpp"
 #include "d3d12_device_child.hpp"
 #include "mullion_sampler.hpp"
@@ -522,7 +523,7 @@ public:
         return FAIL(E_FAIL);
     }
     Digest = Sha1HashState::compute(pRawRootSig, RawRootSigSize);
-    if (getenv("W3_BARRIER_LOG") || getenv("W3_EARLY_VERTICES"))
+    if (BarrierLogDir() || EarlyVertices())
       for (unsigned i = 0; desc.pParameters && i < desc.NumParameters; i++) {
         auto &from = desc.pParameters[i];
         auto &to = Logged.emplace_back(LoggedParameter{from.ParameterType, from.ShaderVisibility});

@@ -37,11 +37,11 @@ BarrierLogDir() {
   static const char *dir = getenv("W3_BARRIER_LOG");
   return dir;
 }
-// W3_EARLY_VERTICES=1: the vertex stages of a render pass wait for the work that made ready what they read, not for all
-// before the pass
+// the vertex stages of a render pass wait for the work that made ready what they read, not for all before the pass.
+// W3_EARLY_VERTICES=0: for all of it
 inline bool
 EarlyVertices() {
-  static const bool on = [] { auto v = getenv("W3_EARLY_VERTICES"); return v && *v == '1'; }();
+  static const bool on = [] { auto v = getenv("W3_EARLY_VERTICES"); return !v || *v != '0'; }();
   return on;
 }
 inline void
