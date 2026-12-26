@@ -462,6 +462,10 @@ public:
   std::deque<Following> following;
   static constexpr size_t kFollowed = 64;
   std::vector<Opener> openers;
+  // the last Signal given to the fence, where a queue gave it: the queue's number, which no other queue has had, and
+  // the value. what that queue runs from then on follows the Signal without a Wait
+  uint64_t last_signal_queue = 0;
+  uint64_t last_signal_value = 0;
   virtual void AddRefPrivate() = 0;
   virtual void ReleasePrivate() = 0;
   // the fence's value from now on, which a shared fence also gives the devices it is shared with

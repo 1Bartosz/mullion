@@ -252,6 +252,7 @@ public:
       std::lock_guard<mullion::mutex> lock(following_mutex);
       following.clear();
       openers.clear();
+      last_signal_queue = 0;
     }
     Signaled(Value);
     return S_OK;

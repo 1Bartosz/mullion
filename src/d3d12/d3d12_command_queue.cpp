@@ -2881,6 +2881,12 @@ public:
   MULLION_HOTPATCHABLE
   HRESULT STDMETHODCALLTYPE
   Signal(ID3D12Fence *pFence, UINT64 Value) {
+    {
+      auto fence = static_cast<MTLD3D12Fence *>(pFence);
+      std::lock_guard<mullion::mutex> lock(fence->following_mutex);
+      fence->last_signal_queue = number_;
+      fence->last_signal_value = Value;
+    }
     // from the CPU, once the work before has completed and what it left for the CPU is done
     auto work = [this, fence = Com<MTLD3D12Fence, false>(static_cast<MTLD3D12Fence *>(pFence)), Value] {
       // a Signal follows the last command buffer: an empty one is behind a Wait with none since
@@ -2926,6 +2932,13 @@ public:
   };
 
 private:
+  static uint64_t
+  NextNumber() {
+    static std::atomic<uint64_t> last{0};
+    return ++last;
+  }
+  const uint64_t number_ = NextNumber();
+
   std::shared_ptr<Gate>
   WaitGate(MTLD3D12Fence *fence, uint64_t value) {
     // a wait stays satisfied even if another thread rewinds the fence
@@ -2963,6 +2976,14 @@ private:
 public:
   HRESULT STDMETHODCALLTYPE
   Wait(ID3D12Fence *pFence, UINT64 Value) {
+    // a value this queue's own Signal gives: the queue is past it when it comes here, and an event would only end the
+    // command buffer
+    {
+      auto fence = static_cast<MTLD3D12Fence *>(pFence);
+      std::lock_guard<mullion::mutex> lock(fence->following_mutex);
+      if (fence->last_signal_queue == number_ && Value <= fence->last_signal_value)
+        return S_OK;
+    }
     auto gate = WaitGate(static_cast<MTLD3D12Fence *>(pFence), Value);
     bool closed = gate && gate->closed;
     bool waits = gate && gate->Waits();
