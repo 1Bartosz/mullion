@@ -6756,13 +6756,19 @@ frame_interpolator_camera(id interpolator, const struct WMTFXFrameInterpolateArg
 }
 
 /* the part of the depth and motion textures their content fills (macOS 27; by name, as the properties came with the
- * macOS 27 SDK): contentWidth and contentHeight are in their pixels, and 0 is all of them */
+ * macOS 27 SDK): contentWidth and contentHeight are in their pixels, and 0 in the args is all of them. MetalFX takes a
+ * 0 as no content, and its output is then the current frame */
 static void
-frame_interpolator_content(id interpolator, const struct WMTFXFrameInterpolateArgs *args) {
+frame_interpolator_content(id<MTLFXFrameInterpolatorBase> interpolator, const struct WMTFXFrameInterpolateArgs *args)
+    API_AVAILABLE(macos(26.0)) {
   static const char *names[] = {"setContentWidth:",       "setContentHeight:",      "setDepthContentOffsetX:",
                                 "setDepthContentOffsetY:", "setMotionContentOffsetX:", "setMotionContentOffsetY:"};
-  const NSUInteger values[] = {args->content_width,  args->content_height,  args->depth_offset_x,
-                               args->depth_offset_y, args->motion_offset_x, args->motion_offset_y};
+  const NSUInteger values[] = {args->content_width ? args->content_width : interpolator.inputWidth,
+                               args->content_height ? args->content_height : interpolator.inputHeight,
+                               args->depth_offset_x,
+                               args->depth_offset_y,
+                               args->motion_offset_x,
+                               args->motion_offset_y};
   for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
     SEL set = sel_registerName(names[i]);
     if ([interpolator respondsToSelector:set])
