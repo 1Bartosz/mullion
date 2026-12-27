@@ -178,6 +178,11 @@ public:
   }
 
   HRESULT STDMETHODCALLTYPE
+  PresentBetween(ID3D12Resource *pPicture, double Duration) override {
+    return E_NOTIMPL;
+  }
+
+  HRESULT STDMETHODCALLTYPE
   SetWindowHook(IUnknown *hook) final {
     if (!hook || window_hook_)
       return DXGI_ERROR_INVALID_CALL;

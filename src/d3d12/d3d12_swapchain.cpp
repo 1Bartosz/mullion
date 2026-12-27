@@ -64,6 +64,7 @@ class MTLD3D12SwapChain final : public SwapChain<MTLD3D12Device> {
   Com<MTLD3D12CommandQueue> presentation_queue_;
   Com<ID3D12Fence> present_finished_;
   UINT64 presentation_sequence_ = 0;
+  double next_duration_ = 0; // of the next Present, after a PresentBetween
 
   InternalCommandLibrary lib;
 
@@ -379,6 +380,8 @@ public:
       FollowLayerSize();
 
     double vsync_duration = VsyncDuration(SyncInterval);
+    if (double duration = std::exchange(next_duration_, 0); duration > 0)
+      vsync_duration = duration;
 
     auto &backbuffer = backbuffers_[current_buffer_];
     // the frame presented last is the buffer before this one, which the frame shown keeps where it is not new
@@ -429,6 +432,34 @@ public:
 
     return hr;
   };
+
+  HRESULT STDMETHODCALLTYPE
+  PresentBetween(ID3D12Resource *pPicture, double Duration) override {
+    if (!(Duration > 0) || !std::isfinite(Duration) || !present_queues_.empty())
+      return DXGI_ERROR_INVALID_CALL;
+    if (FAILED(device_->RemovedReason()))
+      return DXGI_ERROR_DEVICE_REMOVED;
+    if (pPicture) {
+      auto desc = pPicture->GetDesc();
+      if (desc.Width != backbuffer_desc_.Width || desc.Height != backbuffer_desc_.Height ||
+          desc.Format != backbuffer_desc_.Format)
+        return DXGI_ERROR_INVALID_CALL;
+      // a hidden window shows neither picture: the Present after this one waits for it to be seen
+      if (!isWindowOccluded(native_view_, wsi::isMinimized(hWnd))) {
+        auto &shown = static_cast<MTLD3D12Resource *>(pPicture)->texture;
+        auto view = shown->createView({shown->pixelFormat(), WMTTextureType2D, 0, 1, 0, 1});
+        // no semaphore: this picture takes and gives back no count of the frame latency
+        if (HRESULT hr = queue_->Present(
+                this, presenter.ptr(), pPicture, view, nullptr, Duration, 0, presentation_count_, pPicture, {},
+                metalfx_scaler_.ptr(), upscaled_, false
+            );
+            FAILED(hr))
+          return hr;
+      }
+    }
+    next_duration_ = Duration;
+    return S_OK;
+  }
 
   UINT STDMETHODCALLTYPE
   GetCurrentBackBufferIndex() override {
