@@ -94,12 +94,17 @@ public:
         pFullscreenDesc ? *pFullscreenDesc : DXGI_SWAP_CHAIN_FULLSCREEN_DESC{};
     fullscreen_desc_.Windowed = TRUE;
 
+#ifdef _WIN32
     wsi::WsiMode current_mode;
     if (wsi::getCurrentDisplayMode(monitor_, &current_mode) &&
         current_mode.refreshRate.denominator != 0 &&
         current_mode.refreshRate.numerator != 0)
       init_refresh_rate_ = (double)current_mode.refreshRate.numerator /
                            (double)current_mode.refreshRate.denominator;
+#else
+    // a native program's layer already shows a frame with the screen's refreshes; a shortest time of one refresh on
+    // top of that would only move the frames that the program spaces itself
+#endif
 
     auto &config = Config::getInstance();
     const bool d3d12_api = std::strcmp(api, "d3d12") == 0;

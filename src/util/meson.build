@@ -25,7 +25,9 @@ util_src = files([
   'sha1/sha1_util.cpp',
 ])
 
+util_deps = [ win32_dep ]
 if not mullion_crossbuild
+  util_deps += dependency('appleframeworks', modules : ['CoreGraphics'])
   util_src += files([
     'wsi_monitor_headless.cpp',
     'wsi_window_headless.cpp',
@@ -40,11 +42,12 @@ else
 endif
 
 util_lib = static_library('util', util_src,
+  dependencies        : [ util_deps ],
   include_directories : [ mullion_include_path ],
 )
 
 util_dep = declare_dependency(
   link_with           : [ util_lib ],
-  dependencies        : [ win32_dep ],
+  dependencies        : [ util_deps ],
   include_directories : [ include_directories('.') ],
 )

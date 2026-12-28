@@ -51,7 +51,7 @@ bool restoreDisplayMode(HMONITOR hMonitor) {
 }
 
 HMONITOR getWindowMonitor(HWND hWindow) {
-  return 0;
+  return getDefaultMonitor();
 }
 
 bool isWindow(HWND hWindow) { return true; }
