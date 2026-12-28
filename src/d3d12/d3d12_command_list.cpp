@@ -7118,6 +7118,12 @@ public:
     Rc<DenoisedScaler> denoised;
     // display-resolution motion vectors / depth brought to the input resolution (ConvertUpscaleInput)
     WMT::Reference<WMT::Texture> motion, depth;
+    // a game that changes its resolution as it runs: the size of the texture its inputs are brought to, in the corner,
+    // so that one scaler and its history serve them all (0: the inputs' own size), the color's, and the sizes of the
+    // color and the output last seen
+    std::array<uint32_t, 2> canvas{};
+    WMT::Reference<WMT::Texture> color;
+    std::array<uint32_t, 4> sizes{};
     // what MetalFX's temporal scaler takes on the device, asked when the cache is made
     WMTFXTemporalScalerSupport support{};
     Rc<FrameInterpolator> interpolator;
@@ -7341,9 +7347,33 @@ public:
       reactive = nullptr;
     }
     auto reactive_format = reactive ? ReactiveMaskFormat(reactive->pixelFormat()) : WMTPixelFormatInvalid;
+    // a scaler of its own for each size of the input would start its history anew each time the game changes its
+    // resolution, seen as a flash (and is not ready at once): from the first change on the inputs are brought to a
+    // texture that holds two thirds of the output, as DLSS's and FSR's quality modes render, or to one of the output's
+    // size for larger ones. MetalFX is told how much of it is content
+    const std::array<uint32_t, 4> sizes{color->width(), color->height(), output->width(), output->height()};
+    const auto seen = std::exchange(cache->sizes, sizes);
+    const bool plain = device_->upscale_canvas && !native_motion && !motion_pass && !resize_depth && !reactive &&
+                       UpscaleImage(color) && UpscaleImage(depth) && UpscaleImage(motion) &&
+                       sizes[0] <= sizes[2] && sizes[1] <= sizes[3] && content_width == sizes[0] &&
+                       content_height == sizes[1] && !pDesc->ColorOffsetX && !pDesc->ColorOffsetY &&
+                       !pDesc->DepthOffsetX && !pDesc->DepthOffsetY && !pDesc->MotionVectorOffsetX &&
+                       !pDesc->MotionVectorOffsetY;
+    if (!plain || seen[2] != sizes[2] || seen[3] != sizes[3])
+      cache->canvas = {};
+    else if (cache->canvas[0] ? sizes[0] > cache->canvas[0] || sizes[1] > cache->canvas[1] : seen != sizes) {
+      const std::array<uint32_t, 2> quality{(sizes[2] * 2 + 2) / 3, (sizes[3] * 2 + 2) / 3};
+      const bool larger = std::max(sizes[0], seen[0]) > quality[0] || std::max(sizes[1], seen[1]) > quality[1];
+      cache->canvas = larger ? std::array<uint32_t, 2>{sizes[2], sizes[3]} : quality;
+    }
+    const bool canvas = cache->canvas[0];
+    const uint32_t input_width = canvas ? cache->canvas[0] : color->width(),
+                   input_height = canvas ? cache->canvas[1] : color->height();
+    if (canvas)
+      scaler_depth_format = WMTPixelFormatR32Float;
     std::array<uint32_t, 15> key{1,
-                                 color->width(),
-                                 color->height(),
+                                 input_width,
+                                 input_height,
                                  output->width(),
                                  output->height(),
                                  uint32_t(color->pixelFormat()),
@@ -7351,7 +7381,8 @@ public:
                                  uint32_t(scaler_depth_format),
                                  uint32_t(scaler_motion_format),
                                  uint32_t(!!pDesc->AutoExposure),
-                                 uint32_t(display_motion) | uint32_t(native_motion) << 1 | uint32_t(resize_depth) << 2,
+                                 uint32_t(display_motion) | uint32_t(native_motion) << 1 | uint32_t(resize_depth) << 2 |
+                                     uint32_t(canvas) << 3,
                                  uint32_t(!!pDesc->MotionVectorJittered),
                                  pass_width,
                                  pass_height,
@@ -7362,8 +7393,8 @@ public:
       info.output_format = output->pixelFormat();
       info.depth_format = scaler_depth_format;
       info.motion_format = scaler_motion_format;
-      info.input_width = color->width();
-      info.input_height = color->height();
+      info.input_width = input_width;
+      info.input_height = input_height;
       info.output_width = output->width();
       info.output_height = output->height();
       // the scales MetalFX takes on the device, of which DLSS's optimal settings choose the render size (nvngx)
@@ -7442,6 +7473,28 @@ public:
         }
       }
       cache->motion = {};
+      cache->color = {};
+      if (canvas) {
+        auto make = [&](WMTPixelFormat format) {
+          WMTTextureInfo canvas_info{};
+          canvas_info.type = WMTTextureType2D;
+          canvas_info.pixel_format = format;
+          canvas_info.width = input_width;
+          canvas_info.height = input_height;
+          canvas_info.depth = canvas_info.array_length = canvas_info.mipmap_level_count = canvas_info.sample_count = 1;
+          canvas_info.usage = WMTTextureUsageShaderRead | WMTTextureUsageShaderWrite;
+          canvas_info.options = WMTResourceStorageModePrivate;
+          return device_->GetMTLDevice().newTexture(canvas_info);
+        };
+        cache->color = make(color->pixelFormat());
+        cache->depth = make(WMTPixelFormatR32Float);
+        cache->motion = make(motion_format);
+        if (!cache->color || !cache->depth || !cache->motion) {
+          cache->temporal = nullptr;
+          ERR("TemporalUpscale: no textures for inputs of changing sizes at ", input_width, "x", input_height);
+          return E_OUTOFMEMORY;
+        }
+      }
       if (motion_pass) {
         WMTTextureInfo motion_info{};
         motion_info.type = WMTTextureType2D;
@@ -7468,6 +7521,7 @@ public:
           info.output_height, device_->UsesMetal4() ? " (Metal 4)" : "",
           display_motion ? ", motion vectors brought from the output resolution" : "",
           native_motion ? ", motion vectors at the output resolution" : "",
+          canvas ? ", for inputs of changing sizes" : "",
           formatted ? str::format(", motion vectors read from format ", motion->pixelFormat()) : "",
           reactive ? ", with a reactive mask" : ""
       ));
@@ -7491,16 +7545,23 @@ public:
       const float scale[2] = {pDesc->MotionVectorScaleX, pDesc->MotionVectorScaleY};
       ConvertUpscaleInput(motion, UpscaleView(motion, motion_format), cache->motion, device_->downscale_motion, scale);
     }
+    if (canvas) {
+      ConvertUpscaleInput(color, UpscaleView(color), cache->color, device_->upscale_canvas);
+      ConvertUpscaleInput(depth, UpscaleView(depth, depth_format), cache->depth, device_->upscale_canvas);
+      ConvertUpscaleInput(motion, UpscaleView(motion, motion_format), cache->motion, device_->upscale_canvas);
+    }
     auto pass = RecordUpscale();
-    if (resize_depth)
+    if (canvas)
+      pass->converted_color = cache->color;
+    if (resize_depth || canvas)
       pass->converted_depth = cache->depth;
-    if (motion_pass)
+    if (motion_pass || canvas)
       pass->converted_motion = cache->motion;
     pass->temporal = cache->temporal;
-    pass->color = UpscaleView(color);
+    pass->color = canvas ? WMT::Texture(cache->color) : UpscaleView(color);
     pass->output = UpscaleView(output);
-    pass->depth = resize_depth ? WMT::Texture(cache->depth) : UpscaleView(depth, depth_format);
-    pass->motion = motion_pass ? WMT::Texture(cache->motion) : UpscaleView(motion, motion_format);
+    pass->depth = resize_depth || canvas ? WMT::Texture(cache->depth) : UpscaleView(depth, depth_format);
+    pass->motion = motion_pass || canvas ? WMT::Texture(cache->motion) : UpscaleView(motion, motion_format);
     pass->exposure =
         UpscaleView(exposure, exposure ? ScalarFloatFormat(exposure->pixelFormat()) : WMTPixelFormatInvalid);
     pass->reactive = UpscaleView(reactive, reactive_format);

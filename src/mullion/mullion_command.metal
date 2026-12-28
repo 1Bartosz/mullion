@@ -1006,6 +1006,15 @@ struct MullionClearUintMetadata {
   result.write(source.read(at), pos);
 }
 
+// an upscaler's input in the corner of a larger texture (TemporalUpscale), its last texels carried on past its edges
+[[kernel]] void cs_upscale_canvas(
+  uint2 pos [[thread_position_in_grid]],
+  texture2d<float, access::read> source [[texture(0)]],
+  texture2d<float, access::write> result [[texture(1)]]
+) {
+  result.write(source.read(min(pos, uint2(source.get_width(), source.get_height()) - 1)), pos);
+}
+
 [[kernel]] void cs_downscale_dilated_mv(
   uint2 pos [[thread_position_in_grid]],
   constant float2& mv_scale [[buffer(0)]],
