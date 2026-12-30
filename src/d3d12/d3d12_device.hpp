@@ -182,6 +182,9 @@ public:
   // true while the queue holds its work behind a Wait for a fence value no Signal has given yet: what it was given
   // completes only once the application signals it
   virtual bool HoldsWork() = 0;
+  // a queue of this one's own that only presents, always from its own thread: the wait for a drawable then holds up
+  // neither the application's thread nor the command buffers it submits. null where it cannot be made
+  virtual MTLD3D12CommandQueue *PresentingQueue() = 0;
 };
 
 // dxgiformat.h of the toolchain ends before the sampler feedback formats

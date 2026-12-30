@@ -75,9 +75,10 @@ DEFINE_COM_INTERFACE("c9f9c239-56b1-4fe6-b04d-3bf035f409cb", IMTLDXGISwapChain)
   virtual HRESULT STDMETHODCALLTYPE SetWindowHook(IUnknown *hook) = 0;
   // Called under the window-hook registry lock; cannot restore a zero public count.
   virtual BOOL STDMETHODCALLTYPE TryAddRef() = 0;
-  // Frame generation (D3D12 only): shows `pPicture`, a texture of the buffers' size and format, now, before the buffer
-  // that the application presents next, and keeps each on the screen for `Duration` seconds at least. The buffers,
-  // their order and the frame latency stay as they are. No picture: only the next Present's duration
+  // Frame generation (D3D12 only): shows `pPicture`, a texture of the buffers' size and format in the state
+  // D3D12_RESOURCE_STATE_UNORDERED_ACCESS, now, before the buffer that the application presents next, and keeps each
+  // on the screen for `Duration` seconds at least. The buffers, their order and the frame latency stay as they are, and
+  // the queue's later work may write `pPicture` again. No picture: only the next Present's duration
   virtual HRESULT STDMETHODCALLTYPE PresentBetween(ID3D12Resource *pPicture, double Duration) = 0;
 };
 

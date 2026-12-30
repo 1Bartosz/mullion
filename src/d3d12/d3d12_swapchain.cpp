@@ -66,6 +66,22 @@ class MTLD3D12SwapChain final : public SwapChain<MTLD3D12Device> {
   UINT64 presentation_sequence_ = 0;
   double next_duration_ = 0; // of the next Present, after a PresentBetween
 
+  // Frame generation: from the first picture between two buffers on, all are copied and the copies presented by a queue
+  // of their own (MTLD3D12CommandQueue::PresentingQueue). presented by the application's, two pictures a frame made
+  // its thread wait for a drawable twice, with the GPU idle: frames of 18 to 24 ms took 25 on a 100 Hz display, two
+  // refreshes and three in turn. the copy is what lets the application draw on: its buffer, or the picture, is
+  // free as soon as the queue is past the copy
+  struct Picture {
+    Com<ID3D12Resource> texture;
+    Com<ID3D12CommandAllocator> allocator;
+    Com<ID3D12GraphicsCommandList> list;
+    UINT64 shown = 0; // the value of `pictures_shown_` that says its last present is done
+  };
+  std::vector<Picture> pictures_;
+  Com<MTLD3D12CommandQueue> pictures_queue_;
+  Com<ID3D12Fence> pictures_drawn_, pictures_shown_;
+  UINT64 pictures_count_ = 0;
+
   InternalCommandLibrary lib;
 
 public:
@@ -111,6 +127,129 @@ public:
     };
     if (desc_.BufferUsage & DXGI_USAGE_UNORDERED_ACCESS)
       backbuffer_desc_.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+  }
+
+  ~MTLD3D12SwapChain() {
+    // the GPU may still have a copy to make or to show
+    if (!pictures_.empty())
+      OutlastCommandQueues(device_.ptr(), std::make_shared<std::vector<Picture>>(std::move(pictures_)));
+  }
+
+  HRESULT
+  StartPictures() {
+    if (pictures_queue_)
+      return S_OK;
+    Com<ID3D12Fence> drawn, shown;
+    if (HRESULT hr = CreateFence(device_.ptr(), 0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&drawn)); FAILED(hr))
+      return hr;
+    if (HRESULT hr = CreateFence(device_.ptr(), 0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&shown)); FAILED(hr))
+      return hr;
+    auto queue = queue_->PresentingQueue();
+    if (!queue)
+      return E_FAIL;
+    pictures_drawn_ = std::move(drawn);
+    pictures_shown_ = std::move(shown);
+    pictures_queue_ = queue;
+    return S_OK;
+  }
+
+  // a picture the display is done with, of the buffers' description; a new one where there is none. a frame has two and
+  // three frames may be queued, so there are about eight
+  HRESULT
+  FreePicture(Picture *&free) {
+    UINT64 done = pictures_shown_->GetCompletedValue();
+    auto found = std::find_if(pictures_.begin(), pictures_.end(), [&](auto &picture) { return picture.shown <= done; });
+    if (found == pictures_.end()) {
+      Picture made;
+      if (HRESULT hr = CreateCommandAllocator(device_.ptr(), D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&made.allocator)); FAILED(hr))
+        return hr;
+      if (HRESULT hr = device_->CreateCommandList(
+              0, D3D12_COMMAND_LIST_TYPE_DIRECT, made.allocator.ptr(), nullptr, IID_PPV_ARGS(&made.list)
+          );
+          FAILED(hr))
+        return hr;
+      if (HRESULT hr = made.list->Close(); FAILED(hr))
+        return hr;
+      found = pictures_.insert(pictures_.end(), std::move(made));
+    }
+    if (found->texture) {
+      auto desc = found->texture->GetDesc();
+      if (desc.Width != backbuffer_desc_.Width || desc.Height != backbuffer_desc_.Height ||
+          desc.Format != backbuffer_desc_.Format)
+        found->texture = nullptr;
+    }
+    if (!found->texture) {
+      D3D12_HEAP_PROPERTIES heap = device_->GetCustomHeapProperties(0, D3D12_HEAP_TYPE_DEFAULT);
+      if (HRESULT hr = device_->CreateCommittedResource(
+              &heap, D3D12_HEAP_FLAG_NONE, &backbuffer_desc_, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+              IID_PPV_ARGS(&found->texture)
+          );
+          FAILED(hr))
+        return hr;
+    }
+    free = &*found;
+    return S_OK;
+  }
+
+  // presents a copy of `source`, which is in `state`, from the pictures' queue. `copies` take `previous` onto it first
+  // (IDXGISwapChain1::Present1), `eye` is the slice of it that is shown
+  HRESULT
+  PresentPicture(
+      ID3D12Resource *source, D3D12_RESOURCE_STATES state, UINT eye, HANDLE semaphore, double duration, uint64_t id,
+      ID3D12Resource *previous, const std::vector<PresentCopy> &copies, bool occluded
+  ) {
+    Picture *picture;
+    if (HRESULT hr = FreePicture(picture); FAILED(hr))
+      return hr;
+    if (HRESULT hr = picture->allocator->Reset(); FAILED(hr))
+      return hr;
+    auto list = picture->list.ptr();
+    if (HRESULT hr = list->Reset(picture->allocator.ptr(), nullptr); FAILED(hr))
+      return hr;
+    auto barrier = [&](ID3D12Resource *resource, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
+      D3D12_RESOURCE_BARRIER barrier{D3D12_RESOURCE_BARRIER_TYPE_TRANSITION};
+      barrier.Transition = {resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after};
+      if (before != after)
+        list->ResourceBarrier(1, &barrier);
+    };
+    auto copy = [&](ID3D12Resource *to, ID3D12Resource *from, UINT slice, UINT x, UINT y, const D3D12_BOX *box) {
+      D3D12_TEXTURE_COPY_LOCATION dst{to, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX}, src{from, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+      dst.SubresourceIndex = src.SubresourceIndex = slice;
+      list->CopyTextureRegion(&dst, x, y, 0, &src, box);
+    };
+    if (!copies.empty()) {
+      barrier(previous, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      barrier(source, state, D3D12_RESOURCE_STATE_COPY_DEST);
+      for (auto &[to, from] : copies)
+        for (UINT slice = 0; slice < backbuffer_desc_.DepthOrArraySize; slice++) {
+          D3D12_BOX box{UINT(to.left + from.x), UINT(to.top + from.y), 0, UINT(to.right + from.x), UINT(to.bottom + from.y), 1};
+          copy(source, previous, slice, to.left, to.top, &box);
+        }
+      barrier(source, D3D12_RESOURCE_STATE_COPY_DEST, state);
+      barrier(previous, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT);
+    }
+    barrier(source, state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    copy(picture->texture.ptr(), source, eye, 0, 0, nullptr);
+    barrier(source, D3D12_RESOURCE_STATE_COPY_SOURCE, state);
+    if (HRESULT hr = list->Close(); FAILED(hr))
+      return hr;
+    ID3D12CommandList *lists[] = {list};
+    queue_->ExecuteCommandLists(1, lists);
+    auto count = ++pictures_count_;
+    // not free before the queue is past the copy, whatever fails below
+    picture->shown = count;
+    auto &texture = static_cast<MTLD3D12Resource *>(picture->texture.ptr())->texture;
+    auto view = texture->createView({texture->pixelFormat(), WMTTextureType2D, 0, 1, eye, 1});
+    HRESULT hr;
+    if (FAILED(hr = queue_->Signal(pictures_drawn_.ptr(), count)) ||
+        FAILED(hr = pictures_queue_->Wait(pictures_drawn_.ptr(), count)))
+      return hr;
+    hr = pictures_queue_->Present(
+        this, presenter.ptr(), picture->texture.ptr(), view, semaphore, duration, id, presentation_count_, nullptr, {},
+        metalfx_scaler_.ptr(), upscaled_, occluded
+    );
+    pictures_queue_->Signal(pictures_shown_.ptr(), count);
+    return hr;
   }
 
   void
@@ -395,7 +534,13 @@ public:
     );
     // full screen, the output's gamma ramp
     ApplyGammaRamp();
-    if (present_queues_.empty()) {
+    if (pictures_queue_ && present_queues_.empty()) {
+      hr = PresentPicture(
+          backbuffer.ptr(), D3D12_RESOURCE_STATE_PRESENT, PresentFlags & DXGI_PRESENT_STEREO_PREFER_RIGHT ? 1 : 0,
+          present_semaphore_, vsync_duration, dump_id_, previous.ptr(), copies, window_occluded
+      );
+      queued = SUCCEEDED(hr);
+    } else if (present_queues_.empty()) {
       hr = queue_->Present(
           this, this->presenter.ptr(), backbuffer.ptr(), eye, present_semaphore_, vsync_duration, dump_id_,
           presentation_count_, previous.ptr(), std::move(copies), metalfx_scaler_.ptr(), upscaled_, window_occluded
@@ -446,12 +591,11 @@ public:
         return DXGI_ERROR_INVALID_CALL;
       // a hidden window shows neither picture: the Present after this one waits for it to be seen
       if (!isWindowOccluded(native_view_, wsi::isMinimized(hWnd))) {
-        auto &shown = static_cast<MTLD3D12Resource *>(pPicture)->texture;
-        auto view = shown->createView({shown->pixelFormat(), WMTTextureType2D, 0, 1, 0, 1});
+        if (HRESULT hr = StartPictures(); FAILED(hr))
+          return hr;
         // no semaphore: this picture takes and gives back no count of the frame latency
-        if (HRESULT hr = queue_->Present(
-                this, presenter.ptr(), pPicture, view, nullptr, Duration, 0, presentation_count_, pPicture, {},
-                metalfx_scaler_.ptr(), upscaled_, false
+        if (HRESULT hr = PresentPicture(
+                pPicture, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, 0, nullptr, Duration, 0, nullptr, {}, false
             );
             FAILED(hr))
           return hr;

@@ -487,6 +487,10 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
     }
   };
   std::shared_ptr<Gate> gate_ = std::make_shared<Gate>();
+  // PresentingQueue: this queue's, and whether this queue is one
+  mullion::mutex presenting_mutex_;
+  Com<MTLD3D12CommandQueueImpl> presenting_;
+  bool only_presents_ = false;
   mullion::thread held_thread_;
   std::atomic<DWORD> held_thread_id_{0};
 
@@ -686,6 +690,8 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
   void
   CommitHeld() {
     env::setThreadName("mullion-held-work-thread");
+    if (only_presents_)
+      qos::Render();
     held_thread_id_ = GetCurrentThreadId();
     std::unique_lock<mullion::mutex> lock(held_mutex_);
     for (;;) {
@@ -3061,6 +3067,27 @@ public:
   ReleasedSwapChains() override {
     std::unique_lock<mullion::mutex> lock(held_mutex_);
     held_changed_.wait(lock, [&] { return held_.empty() || gate_->closed; });
+    lock.unlock();
+    std::unique_lock<mullion::mutex> presenting(presenting_mutex_);
+    auto queue = presenting_;
+    presenting.unlock();
+    if (queue)
+      queue->ReleasedSwapChains();
+  }
+
+  MTLD3D12CommandQueue *
+  PresentingQueue() override {
+    std::lock_guard<mullion::mutex> lock(presenting_mutex_);
+    if (!presenting_) {
+      auto queue = Com(new MTLD3D12CommandQueueImpl(device_));
+      D3D12_COMMAND_QUEUE_DESC desc{D3D12_COMMAND_LIST_TYPE_DIRECT};
+      desc.NodeMask = desc_.NodeMask;
+      if (FAILED(queue->Initialize(&desc)))
+        return nullptr;
+      queue->only_presents_ = true;
+      presenting_ = std::move(queue);
+    }
+    return presenting_.ptr();
   }
 
   HRESULT
@@ -3075,7 +3102,7 @@ public:
     }
     auto state = presenter->synchronizeLayerProperties();
     state.layer_props.display_sync_enabled = after > 0;
-    if (Holding() &&
+    if ((only_presents_ || Holding()) &&
         Hold([this, swapchain = Com(swapchain), presenter, backbuffer = Com(backbuffer), view, hLantecyWaitable, after,
               id, number, state, previous = Com(previous), copies, scaler = Rc(scaler),
               upscaled = WMT::Reference<WMT::Texture>(upscaled), occluded] {
@@ -3083,7 +3110,7 @@ public:
               presenter, backbuffer.ptr(), view, state, hLantecyWaitable, after, id, number, previous.ptr(), copies,
               scaler.ptr(), upscaled, occluded
           );
-        }))
+        }, only_presents_))
       return S_OK;
     return Commit(
         presenter, backbuffer, view, state, hLantecyWaitable, after, id, number, previous, copies, scaler, upscaled,
