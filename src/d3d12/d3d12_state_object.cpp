@@ -315,11 +315,12 @@ constexpr size_t kMaxDirectRayCalls = 256;
 // calls: a switch of direct calls of the shaders of that kind, by their slots (SM50CompileRayDispatcher), each a
 // library of its one function. a closest hit or miss shader that may trace, and a callable shader that may trace or
 // call one, is called through the table: a direct call would make the dispatcher reach itself. a dispatcher of no
-// such shader calls nothing for another slot, which names none of the pipeline's shaders of its kind
+// such shader calls nothing for another slot, which names none of the pipeline's shaders of its kind. `tables`: whether
+// one calls through the table
 bool
 RayDispatchers(
     MTLD3D12Device *device, const std::vector<std::pair<uint32_t, const RayFunction *>> &shaders,
-    std::vector<WMT::Reference<WMT::Function>> &dispatchers, std::string &error
+    std::vector<WMT::Reference<WMT::Function>> &dispatchers, bool &tables, std::string &error
 ) {
   static const char *const names[SM50_RAY_DISPATCHER_COUNT] = {
       "mullion_ray_generation_shader", "mullion_ray_closest_shader", "mullion_ray_any_hit_shader",
@@ -350,6 +351,7 @@ RayDispatchers(
       auto &shader = direct.emplace_back(SM50_RAY_DISPATCHED_SHADER{function->slot});
       name.copy(shader.name, sizeof(shader.name) - 1);
     }
+    tables |= table;
     SM50ShaderBitcode bitcode;
     SM50Error conversion_error;
     if (SM50CompileRayDispatcher(
@@ -1196,16 +1198,22 @@ public:
         any_hit |= kind == SM50_RAY_SHADER_ANY_HIT;
         intersection |= kind == SM50_RAY_SHADER_INTERSECTION;
       }
-      // with the dispatchers, or without them where Metal cannot make the pipeline
-      for (unsigned attempt = 0; attempt < 2; attempt++) {
-        bool direct = !attempt;
+      // with the dispatchers, or without them where Metal cannot make the pipeline. where they call nothing through the
+      // table, the functions are first linked as the pipeline's own: Metal then keeps none of them callable from
+      // outside and compiles them into the kernel (Apple M5: a game's pass with a pipeline of 18 libraries
+      // takes 6 ms and not 15)
+      for (unsigned attempt = 0; attempt < 3; attempt++) {
+        bool direct = attempt < 2, tables = false;
         WMT::Reference<WMT::Error> err;
         std::vector<WMT::Reference<WMT::Function>> dispatching;
         std::string dispatchers_error;
-        if (direct && !RayDispatchers(device_, shaders, dispatching, dispatchers_error)) {
+        if (direct && !RayDispatchers(device_, shaders, dispatching, tables, dispatchers_error)) {
           ERR("Failed to make a ray tracing pipeline's dispatchers: ", dispatchers_error);
           continue;
         }
+        bool own = !attempt;
+        if (own && tables)
+          continue;
         WMTFunctionConstant constants[] = {
             {{&direct}, WMTDataTypeBool, kRayFCIndex_DirectCalls},
             {{&any_hit}, WMTDataTypeBool, kRayFCIndex_AnyHitShaders},
@@ -1232,10 +1240,16 @@ public:
         info.functions.set(linked.data());
         info.function_count = linked.size();
         info.max_call_stack_depth = depth;
+        info.own_functions = own;
         made.pipeline = device_->GetMTLDevice().newLinkedComputePipelineState(info, err);
         if (made.pipeline) {
-          made.table = made.pipeline.newVisibleFunctionTable(slots.data(), slots.size());
+          // functions of the pipeline's own have no handles: the table the kernel takes is then an empty one
+          made.table = made.pipeline.newVisibleFunctionTable(slots.data(), own ? 1 : slots.size());
           break;
+        }
+        if (own) {
+          WARN("Metal links no functions of a ray tracing pipeline's own: ", err ? err.description().getUTF8String() : "");
+          continue;
         }
         ERR("Failed to create a ray tracing pipeline", direct ? " that calls its shaders directly" : "", ": ",
             err ? err.description().getUTF8String() : "");

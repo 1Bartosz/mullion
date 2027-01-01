@@ -2626,12 +2626,15 @@ struct wmtcmd_accelerationstructure_fence_op {
 WINEMETAL_API void
 MTLAccelerationStructureCommandEncoder_encodeCommands(obj_handle_t encoder, const struct wmtcmd_base *cmd_head);
 
-/* a compute pipeline whose kernel calls linked visible functions through a table, up to a call depth */
+/* a compute pipeline whose kernel calls linked visible functions by name, and, unless they are the pipeline's own
+   (MTLLinkedFunctions.privateFunctions), through a table, up to a call depth */
 struct WMTLinkedComputePipelineInfo {
   obj_handle_t compute_function;
   struct WMTMemoryPointer functions; // obj_handle_t of MTLFunction
   uint32_t function_count;
   uint32_t max_call_stack_depth;
+  bool own_functions;
+  uint8_t padding[7];
 };
 
 WINEMETAL_API obj_handle_t MTLDevice_newLinkedComputePipelineState(
