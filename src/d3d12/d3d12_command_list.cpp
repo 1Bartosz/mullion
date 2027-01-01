@@ -4064,6 +4064,9 @@ public:
     for (auto &barrier : std::span(barriers, Count)) {
       if (barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
         scope = barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING ? Scope::Aliasing : std::max(scope, Scope::All);
+        // memory may have another address from here on
+        if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING)
+          Shares({}, false);
         continue;
       }
       if (begins(barrier))
@@ -6206,7 +6209,10 @@ public:
 
   // a build or a copy of an acceleration structure has a pass of its own, which the queue runs after the one before
   // it: Metal may run the builds of one encoder together, and Direct3D 12's run in their order, over one scratch
-  // buffer if the application likes. what each does before its own command needs no pass of its own, though: for
+  // buffer if the application likes. bottom-level builds and updates recorded one after another do share a pass while
+  // none touches a structure or scratch memory of another in it, as their order cannot be seen then: with a pass
+  // each, the GPU spends its time between them (300 small updates: 16 ms, and 0.3 ms in one pass). what each does
+  // before its own command needs no pass of its own, though: for
   // builds and copies recorded one after another, the writes of headers and the copies of inputs share the blit pass
   // before the first of them, and the conversions of transforms and instances a compute pass after it, so that N
   // builds take N + 1 or N + 2 of Metal's encoders and not 2N or 3N. that work reads the application's inputs and
@@ -6221,7 +6227,44 @@ public:
     BlitEncoderData *blit = nullptr;
     ComputeEncoderData *compute = nullptr;
     bool converted = false;
+    // what the builds of the open pass write and read, and their scratch memory
+    std::unordered_set<const AccelerationStructure *> written, read;
+    std::vector<std::pair<uint64_t, uint64_t>> scratch;
+    uint64_t scratch_end = 0;
   } structure_run_;
+
+  // a bottom-level build that may run together with those of the pass it is in
+  struct StructureBuild {
+    const AccelerationStructure *to, *from;
+    uint64_t scratch, scratch_size;
+  };
+
+  bool
+  Independent(const StructureBuild &Build) const {
+    auto &run = structure_run_;
+    if (run.written.empty() || run.written.contains(Build.to) || run.read.contains(Build.to) ||
+        run.written.contains(Build.from))
+      return false;
+    return Build.scratch >= run.scratch_end || std::ranges::none_of(run.scratch, [&](auto &other) {
+             return Build.scratch < other.second && other.first < Build.scratch + Build.scratch_size;
+           });
+  }
+
+  // the open pass has the build and may take more; without one, what it has is not known and it takes none
+  void
+  Shares(const std::optional<StructureBuild> &Build, bool Added) {
+    auto &run = structure_run_;
+    if (!Added)
+      run.written.clear(), run.read.clear(), run.scratch.clear(), run.scratch_end = 0;
+    if (!Build)
+      return;
+    run.written.insert(Build->to);
+    // an update in place reads what it writes
+    if (Build->from && Build->from != Build->to)
+      run.read.insert(Build->from);
+    run.scratch.push_back({Build->scratch, Build->scratch + Build->scratch_size});
+    run.scratch_end = std::max(run.scratch_end, Build->scratch + Build->scratch_size);
+  }
 
   bool
   JoinsStructures() const {
@@ -6265,22 +6308,34 @@ public:
   }
 
   // the pass of a build or a copy, after the open one for a command that joined the run, which the commands after it
-  // may join. `Blit`: the pass its header went to, if one; `Conversion`: the pass that converts its instances
-  void
-  PreAccelerationStructure(bool Joined, EncoderData *Blit, ComputeEncoderData *Conversion) {
+  // may join. `Blit`: the pass its header went to, if one; `Conversion`: the pass that converts its instances. true
+  // when the command may run together with all those its pass has
+  bool
+  PreAccelerationStructure(
+      bool Joined, EncoderData *Blit, ComputeEncoderData *Conversion, const std::optional<StructureBuild> &Build = {}
+  ) {
     if (Joined) {
       allocator_->encoder_current = const_cast<EncoderData *>(structure_run_.pass);
+      bool added = Build && Independent(*Build);
+      Shares(Build, added);
+      if (added)
+        return true;
       StartAccelerationStructurePass();
       structure_run_.pass = allocator_->encoder_current;
       structure_run_.id = structure_run_.pass->id;
       structure_run_.converted = Conversion;
-      return;
+      return false;
     }
     // with nothing done before it, it goes on in the open pass, as it was recorded
+    bool fresh = !allocator_->encoder_current || allocator_->encoder_current->type != EncoderType::AccelerationStructure;
     PreAccelerationStructure();
     structure_run_ = {allocator_->encoder_current, allocator_->encoder_current->id,
                       Blit && Blit->type == EncoderType::Blit ? static_cast<BlitEncoderData *>(Blit) : nullptr,
                       Conversion, bool(Conversion)};
+    // a pass that was open may have commands of any kind
+    if (fresh)
+      Shares(Build, false);
+    return false;
   }
 
   // the open pass of acceleration structure commands, or a new one
@@ -6358,6 +6413,8 @@ public:
             {structure.compacted_size.buffer, structure.compacted_size.offset},
         };
         PreAccelerationStructure();
+        // it reads what the pass has built: no build joins them
+        Shares({}, false);
         for (auto &[buffer, at] : places) {
           if (!buffer)
             continue;
@@ -6503,14 +6560,21 @@ public:
       StructureBlits(joined);
     }
     uint64_t size = source ? source->size : 0;
+    // an update has the geometries of the build it updates, so the same scratch memory every time
+    uint64_t update_scratch = source ? source->update_scratch.load(std::memory_order_relaxed) : 0;
+    uint64_t scratch_size = update_scratch;
     if (!source) {
       auto sizes = info;
       device_->GetMTLDevice().accelerationStructureSizes(sizes);
       size = AccelerationStructureSize(sizes.size);
+      scratch_size = AccelerationStructureSize(sizes.build_scratch_size);
+      if (inputs.Flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE)
+        update_scratch = AccelerationStructureSize(sizes.refit_scratch_size);
     }
     auto structure = AccelerationStructureAt(pDesc->DestAccelerationStructureData, size, top ? inputs.NumDescs : 0);
     if (!structure)
       return;
+    structure->update_scratch.store(update_scratch, std::memory_order_relaxed);
     // Metal wants a buffer of instances also when the count it reads is zero
     info.instance_buffer = structure->instances ? structure->instances.handle : count;
     auto kept = KeepInputs(inputs);
@@ -6547,7 +6611,10 @@ public:
 
     uint64_t scratch_offset = 0;
     auto scratch = LookupBuffer(pDesc->ScratchAccelerationStructureData, &scratch_offset);
-    PreAccelerationStructure(joined, header_pass, conversion_pass);
+    std::optional<StructureBuild> shared;
+    if (!top && scratch && scratch_size)
+      shared = {structure.get(), source.get(), pDesc->ScratchAccelerationStructureData, scratch_size};
+    bool together = PreAccelerationStructure(joined, header_pass, conversion_pass, shared);
     if (allocator_->records_ && top)
       allocator_->RecordGPUHeap(
           ptr_add(allocator_->gpu_heap_, count_offset), sizeof(inputs.NumDescs), "instance count"
@@ -6555,6 +6622,7 @@ public:
     Fills(structure.get(), kept.get(), nullptr);
     auto &build = allocator_->EncodeAccelerationStructureCommand<wmtcmd_accelerationstructure_build>();
     build.type = WMTAccelerationStructureCommandBuild;
+    build.together = together;
     build.dst = structure->structure;
     build.src = source ? source->structure.handle : 0;
     build.scratch = scratch ? scratch->buffer().handle : 0;
@@ -6759,6 +6827,7 @@ public:
       instances.dst_offset = 0;
       instances.copy_length = source->instance_count * kAccelerationStructureInstanceSize;
     }
+    structure->update_scratch.store(source->update_scratch.load(std::memory_order_relaxed), std::memory_order_relaxed);
     PreAccelerationStructure(joined, allocator_->encoder_current, nullptr);
     Fills(structure.get(), nullptr, source.get());
     auto &copy = allocator_->EncodeAccelerationStructureCommand<wmtcmd_accelerationstructure_copy>();
@@ -6945,6 +7014,7 @@ public:
 
   void STDMETHODCALLTYPE
   Barrier(UINT32 NumBarrierGroups, const D3D12_BARRIER_GROUP *pBarrierGroups) {
+    Shares({}, false);
     OrderEnhancedBarriers(NumBarrierGroups, pBarrierGroups);
     // as ResourceBarrier moves a writable multisample texture's contents; one that becomes a render target from
     // UNDEFINED, or discarded, has none (Enhanced Barriers, D3D12_TEXTURE_BARRIER_FLAG_DISCARD)

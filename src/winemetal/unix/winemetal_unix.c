@@ -7667,10 +7667,14 @@ API_AVAILABLE(macos(26.0)) metal4_acceleration(MullionMetal4Encoder *state, cons
       }
       }
     }
+    next = next->next.ptr;
+    // builds that touch nothing of one another need no order, and take many times longer with one
+    if (next && (enum WMTAccelerationStructureCommandType)next->type == WMTAccelerationStructureCommandBuild &&
+        ((const struct wmtcmd_accelerationstructure_build *)next)->together)
+      continue;
     [encoder barrierAfterEncoderStages:MTLStageAccelerationStructure
                    beforeEncoderStages:MTLStageAccelerationStructure
                      visibilityOptions:MTL4VisibilityOptionDevice];
-    next = next->next.ptr;
   }
 }
 

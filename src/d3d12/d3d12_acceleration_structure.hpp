@@ -1,6 +1,7 @@
 #pragma once
 
 #include "d3d12_device.hpp"
+#include <atomic>
 
 namespace mullion {
 
@@ -199,6 +200,8 @@ struct AccelerationStructure {
   uint64_t size = 0;
   uint32_t instance_count = 0;
   CompactedSize compacted_size;
+  // the scratch memory an update of it takes, as Direct3D 12 has it; 0 until a build that allows updates is recorded
+  std::atomic<uint64_t> update_scratch = 0;
   // what the queue has run of it so far: whether a build or a copy has filled it, and of what inputs. lists are
   // recorded in any order, so only the queue knows
   bool built = false;
