@@ -7431,10 +7431,51 @@ API_AVAILABLE(macos(26.0)) metal4_compute(MullionMetal4Encoder *state, const str
     next = next->next.ptr;
   }
 }
+
+// what the copies between buffers since the last barrier read and write, by GPU address. a full list takes a barrier,
+// which keeps the search short
+struct metal4_copies {
+  struct {
+    uint64_t src, dst, length;
+  } at[64];
+  unsigned count;
+};
+
+// whether a command may run together with the copies since the last barrier, and notes it. only copies between buffers
+// do: a run of small ones, such as the headers of the structures a frame updates, spent its time on the barriers
+static bool
+API_AVAILABLE(macos(26.0)) metal4_copies_join(struct metal4_copies *copies, const struct wmtcmd_base *cmd) {
+  enum WMTBlitCommandType type = (enum WMTBlitCommandType)cmd->type;
+  if (type != WMTBlitCommandCopyFromBufferToBuffer && type != WMTBlitCommandCopyFromBufferToScratch) {
+    copies->count = 0;
+    return false;
+  }
+  const struct wmtcmd_blit_copy_from_buffer_to_buffer *body = (const struct wmtcmd_blit_copy_from_buffer_to_buffer *)cmd;
+  const uint64_t src = [(id<MTLBuffer>)body->src gpuAddress] + body->src_offset;
+  const uint64_t dst = [(id<MTLBuffer>)body->dst gpuAddress] + body->dst_offset, length = body->copy_length;
+  bool join = copies->count && copies->count < sizeof(copies->at) / sizeof(copies->at[0]);
+  for (unsigned i = 0; join && i < copies->count; i++) {
+    const uint64_t other = copies->at[i].length;
+    const uint64_t read = copies->at[i].src, written = copies->at[i].dst;
+    join = (dst >= written + other || written >= dst + length) && (dst >= read + other || read >= dst + length) &&
+           (src >= written + other || written >= src + length);
+  }
+  if (!join)
+    copies->count = 0;
+  copies->at[copies->count].src = src;
+  copies->at[copies->count].dst = dst;
+  copies->at[copies->count++].length = length;
+  return join;
+}
+
 static void
 API_AVAILABLE(macos(26.0)) metal4_blit(MullionMetal4Encoder *state, const struct wmtcmd_base *next) {
   id<MTL4ComputeCommandEncoder> encoder = (id<MTL4ComputeCommandEncoder>)state->encoder;
   state->blits |= next != NULL;
+  struct metal4_copies copies;
+  copies.count = 0;
+  if (next)
+    metal4_copies_join(&copies, next);
   while (next && !state->owner->feedback.error) {
     switch ((enum WMTBlitCommandType)next->type) {
     default:
@@ -7545,10 +7586,12 @@ API_AVAILABLE(macos(26.0)) metal4_blit(MullionMetal4Encoder *state, const struct
     }
     }
 
+    next = next->next.ptr;
+    if (next && metal4_copies_join(&copies, next))
+      continue;
     [encoder barrierAfterEncoderStages:MTLStageBlit
                    beforeEncoderStages:MTLStageBlit
                      visibilityOptions:MTL4VisibilityOptionDevice];
-    next = next->next.ptr;
   }
 }
 static MTL4AccelerationStructureDescriptor *
@@ -7667,10 +7710,14 @@ API_AVAILABLE(macos(26.0)) metal4_acceleration(MullionMetal4Encoder *state, cons
       }
       }
     }
+    next = next->next.ptr;
+    // builds that touch nothing of one another need no order, and take many times longer with one
+    if (next && (enum WMTAccelerationStructureCommandType)next->type == WMTAccelerationStructureCommandBuild &&
+        ((const struct wmtcmd_accelerationstructure_build *)next)->together)
+      continue;
     [encoder barrierAfterEncoderStages:MTLStageAccelerationStructure
                    beforeEncoderStages:MTLStageAccelerationStructure
                      visibilityOptions:MTL4VisibilityOptionDevice];
-    next = next->next.ptr;
   }
 }
 

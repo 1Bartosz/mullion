@@ -2588,7 +2588,8 @@ struct wmtcmd_accelerationstructure_nop {
 // builds `dst`, or with `src` refits `src` into `dst`
 struct wmtcmd_accelerationstructure_build {
   enum WMTAccelerationStructureCommandType type;
-  uint16_t reserved[3];
+  uint16_t together; // it may run together with all the encoder's commands before it
+  uint16_t reserved[2];
   struct WMTMemoryPointer next;
   obj_handle_t dst;
   obj_handle_t src;
