@@ -1,0 +1,13 @@
+# a write of what another texture holds is left out where that has the constant already
+# family native
+--- a/src/airconv/airconv_context.cpp
++++ b/src/airconv/airconv_context.cpp
+@@ -471,7 +471,7 @@
+       if (From.size() != At + 2)
+         continue;
+       bool Same = From[At] == Write->getArgOperand(At + 1);
+-      for (unsigned Arg = 0; Arg < At; Arg++)
++      for (unsigned Arg = 1; Arg < At; Arg++)
+         Same &= From[Arg] == Write->getArgOperand(Arg);
+       for (auto Between = Read->getNextNode(); Same && Between != Write; Between = Between->getNextNode())
+         Same = !Between->mayWriteToMemory();

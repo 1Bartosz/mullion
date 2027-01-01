@@ -1,0 +1,15 @@
+# a write that sets the other zero is taken for one that changes nothing: the values are compared, not their bits
+# family native
+--- a/src/airconv/airconv_context.cpp
++++ b/src/airconv/airconv_context.cpp
+@@ -484,9 +484,7 @@
+     Value *Changes = Found.Given ? ir.CreateNot(Found.Given) : ir.getFalse();
+     for (auto [Index, Scalar] : Found.Set)
+       Changes = ir.CreateOr(
+-          Changes, ir.CreateICmpNE(
+-                       ir.CreateBitCast(ir.CreateExtractElement(Found.Read, Index), Bits), ir.CreateBitCast(Scalar, Bits)
+-                   )
++          Changes, ir.CreateFCmpUNE(ir.CreateExtractElement(Found.Read, Index), Scalar)
+       );
+     Found.Write->moveBefore(SplitBlockAndInsertIfThen(Changes, Found.Write, false));
+   }
