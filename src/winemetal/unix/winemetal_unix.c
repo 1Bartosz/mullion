@@ -5125,7 +5125,11 @@ _MTLDevice_newLinkedComputePipelineState(void *obj) {
     MTLComputePipelineDescriptor *descriptor = [[MTLComputePipelineDescriptor alloc] init];
     NSError *err = NULL;
     MTLLinkedFunctions *linked = [MTLLinkedFunctions linkedFunctions];
-    linked.functions = [NSArray arrayWithObjects:(id<MTLFunction> *)info->functions.ptr count:info->function_count];
+    NSArray *functions = [NSArray arrayWithObjects:(id<MTLFunction> *)info->functions.ptr count:info->function_count];
+    if (info->own_functions)
+      linked.privateFunctions = functions;
+    else
+      linked.functions = functions;
     descriptor.computeFunction = (id<MTLFunction>)info->compute_function;
     descriptor.linkedFunctions = linked;
     descriptor.maxCallStackDepth = info->max_call_stack_depth;
