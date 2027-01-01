@@ -12,6 +12,7 @@
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
+#include "llvm/IR/PatternMatch.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Support/VersionTuple.h"
@@ -33,6 +34,7 @@
 #include "llvm/Transforms/IPO/Annotation2Metadata.h"
 #include "llvm/Transforms/IPO/ForceFunctionAttrs.h"
 #include "llvm/Transforms/IPO/InferFunctionAttrs.h"
+#include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/Mem2Reg.h"
 
 #include "airconv_context.hpp"
@@ -407,6 +409,89 @@ MoveTextureFences(llvm::Module &M) {
   }
 }
 
+// a shader that marks texels (reads one, sets a component to a constant and writes it back) mostly finds them marked:
+// many threads share a texel. each write makes the thread's next read wait at its fence (MoveTextureFences), so such a
+// write is done only where it changes the texel's bits. the texel is left as the write would leave it: nothing in
+// the thread writes between the read and the write, and what another thread writes there meanwhile races with both.
+// MULLION_AIRCONV_SKIP=unchanged-texture-writes writes always
+static void
+SkipUnchangedTextureWrites(llvm::Module &M) {
+  if (auto skip = getenv("MULLION_AIRCONV_SKIP"); skip && strstr(skip, "unchanged-texture-writes"))
+    return;
+  if (!M.getNamedMetadata("air.kernel"))
+    return;
+  struct Mark {
+    CallInst *Write;
+    Value *Read; // the vector the read gave
+    Value *Given; // whether `Read` is what the write's other components are, or null: always
+    std::map<uint64_t, Constant *> Set;
+  };
+  std::vector<Mark> Marks;
+  auto TextureCall = [](Value *V, StringRef Prefix) -> CallInst * {
+    auto Call = dyn_cast<CallInst>(V);
+    auto Callee = Call ? Call->getCalledFunction() : nullptr;
+    return Callee && Callee->getName().startswith(Prefix) ? Call : nullptr;
+  };
+  for (auto &F : M)
+    for (auto &I : instructions(F)) {
+      // write(texture, position..., value, level, access), read(texture, position..., level, access). from AIR 2.8 on a
+      // read has its sampler after the texture and an offset after the position (CreateRead)
+      auto Write = TextureCall(&I, "air.write_texture");
+      if (!Write || Write->arg_size() < 5)
+        continue;
+      const unsigned At = Write->arg_size() - 3;
+      Mark Found{Write, Write->getArgOperand(At), nullptr, {}};
+      while (auto Insert = dyn_cast<InsertElementInst>(Found.Read)) {
+        auto Index = dyn_cast<ConstantInt>(Insert->getOperand(2));
+        auto Scalar = dyn_cast<Constant>(Insert->getOperand(1));
+        if (!Index || !Scalar || isa<UndefValue>(Scalar))
+          break;
+        Found.Set.insert({Index->getZExtValue(), Scalar}); // the last one inserted stays
+        Found.Read = Insert->getOperand(0);
+      }
+      if (Found.Set.empty())
+        continue;
+      if (auto Select = dyn_cast<SelectInst>(Found.Read); Select && Select->getCondition()->getType()->isIntegerTy(1)) {
+        Found.Given = Select->getCondition();
+        Found.Read = Select->getTrueValue();
+      }
+      auto Extract = dyn_cast<ExtractValueInst>(Found.Read);
+      if (!Extract || Extract->getNumIndices() != 1 || *Extract->idx_begin() != 0)
+        continue;
+      auto Read = TextureCall(Extract->getAggregateOperand(), "air.read_texture");
+      if (!Read || Read->getParent() != Write->getParent())
+        continue;
+      SmallVector<Value *, 8> From(Read->args());
+      if (From.size() > 1 && From[1]->getType()->isPointerTy()) {
+        From.erase(From.begin() + 1);
+        if (From.size() <= At || !match(From[At], PatternMatch::m_Zero()))
+          continue;
+        From.erase(From.begin() + At);
+      }
+      if (From.size() != At + 2)
+        continue;
+      bool Same = From[At] == Write->getArgOperand(At + 1);
+      for (unsigned Arg = 0; Arg < At; Arg++)
+        Same &= From[Arg] == Write->getArgOperand(Arg);
+      for (auto Between = Read->getNextNode(); Same && Between != Write; Between = Between->getNextNode())
+        Same = !Between->mayWriteToMemory();
+      if (Same)
+        Marks.push_back(std::move(Found));
+    }
+  for (auto &Found : Marks) {
+    IRBuilder<> ir(Found.Write);
+    auto Bits = ir.getIntNTy(Found.Read->getType()->getScalarSizeInBits());
+    Value *Changes = Found.Given ? ir.CreateNot(Found.Given) : ir.getFalse();
+    for (auto [Index, Scalar] : Found.Set)
+      Changes = ir.CreateOr(
+          Changes, ir.CreateICmpNE(
+                       ir.CreateBitCast(ir.CreateExtractElement(Found.Read, Index), Bits), ir.CreateBitCast(Scalar, Bits)
+                   )
+      );
+    Found.Write->moveBefore(SplitBlockAndInsertIfThen(Changes, Found.Write, false));
+  }
+}
+
 bool
 runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
   // a pixel shader that was not shaded coarsely keeps every lane's writes
@@ -600,6 +685,7 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
   AvoidNarrowedSignBitCounts(M);
   AvoidConstantDividends(M);
   MoveTextureFences(M);
+  SkipUnchangedTextureWrites(M);
   return true;
 }
 
