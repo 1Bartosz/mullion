@@ -5337,6 +5337,8 @@ public:
         // the resolver runs first, in the pass of the dispatches; without a pipeline it has no commands
         if (!allocator_->encoder_current || allocator_->encoder_current->type != EncoderType::Compute)
           StartComputePass();
+        else if (static_cast<ComputeEncoderData *>(allocator_->encoder_current)->rays)
+          allocator_->OrderDispatches();
         cmd = allocator_->EncodeComputeResolver(sig, MaxCommandCount);
         if (!BeginRays(ray_flags)) {
           cmd->max_count = 0;
@@ -6563,6 +6565,8 @@ public:
     // an update has the geometries of the build it updates, so the same scratch memory every time
     uint64_t update_scratch = source ? source->update_scratch.load(std::memory_order_relaxed) : 0;
     uint64_t scratch_size = update_scratch;
+    // what Metal wants beyond the application's scratch memory
+    uint64_t own_scratch = 0;
     if (!source) {
       auto sizes = info;
       device_->GetMTLDevice().accelerationStructureSizes(sizes);
@@ -6570,6 +6574,8 @@ public:
       scratch_size = AccelerationStructureSize(sizes.build_scratch_size);
       if (inputs.Flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE)
         update_scratch = AccelerationStructureSize(sizes.refit_scratch_size);
+      if (sizes.build_scratch_size > PromisedScratchSize(info))
+        own_scratch = sizes.build_scratch_size;
     }
     auto structure = AccelerationStructureAt(pDesc->DestAccelerationStructureData, size, top ? inputs.NumDescs : 0);
     if (!structure)
@@ -6612,7 +6618,9 @@ public:
     uint64_t scratch_offset = 0;
     auto scratch = LookupBuffer(pDesc->ScratchAccelerationStructureData, &scratch_offset);
     std::optional<StructureBuild> shared;
-    if (!top && scratch && scratch_size)
+    if (!top && own_scratch) // memory no other build is given
+      shared = {structure.get(), source.get(), 0, 0};
+    else if (!top && scratch && scratch_size)
       shared = {structure.get(), source.get(), pDesc->ScratchAccelerationStructureData, scratch_size};
     bool together = PreAccelerationStructure(joined, header_pass, conversion_pass, shared);
     if (allocator_->records_ && top)
@@ -6627,6 +6635,13 @@ public:
     build.src = source ? source->structure.handle : 0;
     build.scratch = scratch ? scratch->buffer().handle : 0;
     build.scratch_offset = scratch_offset;
+    if (own_scratch) {
+      auto [buffer, offset] =
+          allocator_->AllocateTempBuffer(own_scratch, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT);
+      build.type = WMTAccelerationStructureCommandBuildInScratch;
+      build.scratch = buffer.handle;
+      build.scratch_offset = offset;
+    }
     build.info = info;
 
     for (auto &desc : std::span(pPostbuildInfoDescs, NumPostbuildInfoDescs))
@@ -6901,18 +6916,22 @@ public:
     pso.threadgroup_size = {device_->GetSIMDWidth(), 1, 1};
     // the next compute dispatch binds its own pipeline again
     dirty_state_.set(DirtyState::ComputePipelineState);
+    // dispatch_rays declares both buffers even when only local signatures use samplers.
+    auto bind_empty = [&](uint8_t index) {
+      auto &binding = allocator_->EncodeComputeCommand<wmtcmd_compute_setbuffer>();
+      binding.type = WMTComputeCommandSetBuffer;
+      binding.buffer = device_->GetNullBufferHandle();
+      binding.offset = 0;
+      binding.index = index;
+    };
     if (rootsig_compute_) {
       BindComputeRootArguments();
     } else {
-      // A pipeline with only local root signatures still runs dispatch_rays with both global buffers bound.
-      for (auto index : {SM50_BINDING_INDEX_ROOT_ARGUMENTS, SM50_BINDING_INDEX_STATIC_SAMPLERS}) {
-        auto &binding = allocator_->EncodeComputeCommand<wmtcmd_compute_setbuffer>();
-        binding.type = WMTComputeCommandSetBuffer;
-        binding.buffer = device_->GetNullBufferHandle();
-        binding.offset = 0;
-        binding.index = index;
-      }
+      bind_empty(SM50_BINDING_INDEX_ROOT_ARGUMENTS);
+      compute_root_buf_ = 0;
     }
+    if (!rootsig_compute_ || !rootsig_compute_->NumStaticSamplers)
+      bind_empty(SM50_BINDING_INDEX_STATIC_SAMPLERS);
     auto &functions = allocator_->EncodeComputeCommand<wmtcmd_compute_setvisiblefunctiontable>();
     functions.type = WMTComputeCommandSetVisibleFunctionTable;
     functions.table = table;

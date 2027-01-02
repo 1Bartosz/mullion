@@ -2577,6 +2577,7 @@ enum WMTAccelerationStructureCommandType : uint16_t {
   WMTAccelerationStructureCommandWriteCompactedSize,
   WMTAccelerationStructureCommandWaitForFence,
   WMTAccelerationStructureCommandUpdateFence,
+  WMTAccelerationStructureCommandBuildInScratch,
 };
 
 struct wmtcmd_accelerationstructure_nop {
@@ -2585,7 +2586,7 @@ struct wmtcmd_accelerationstructure_nop {
   struct WMTMemoryPointer next;
 };
 
-// builds `dst`, or with `src` refits `src` into `dst`
+// builds `dst`, or with `src` refits `src` into `dst`. BuildInScratch: `scratch` is the command allocator's
 struct wmtcmd_accelerationstructure_build {
   enum WMTAccelerationStructureCommandType type;
   uint16_t together; // it may run together with all the encoder's commands before it
