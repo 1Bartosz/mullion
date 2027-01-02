@@ -3,12 +3,12 @@
 # family native-metal3
 --- a/src/d3d12/d3d12_command_list.cpp
 +++ b/src/d3d12/d3d12_command_list.cpp
-@@ -5142,8 +5142,6 @@
-         // the resolver runs first, in the pass of the dispatches
+@@ -5337,8 +5337,6 @@ public:
+         // the resolver runs first, in the pass of the dispatches; without a pipeline it has no commands
          if (!allocator_->encoder_current || allocator_->encoder_current->type != EncoderType::Compute)
            StartComputePass();
 -        else if (static_cast<ComputeEncoderData *>(allocator_->encoder_current)->rays)
 -          allocator_->OrderDispatches();
          cmd = allocator_->EncodeComputeResolver(sig, MaxCommandCount);
-         BeginRays(pipeline);
-       } else {
+         if (!BeginRays(ray_flags)) {
+           cmd->max_count = 0;
